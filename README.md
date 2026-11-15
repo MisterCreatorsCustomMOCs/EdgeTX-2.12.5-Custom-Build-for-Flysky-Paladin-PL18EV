@@ -4,7 +4,7 @@
 
 **Firmware MC 1.2** · based on EdgeTX 2.12.5 · made by **MisterCreators Custom MOCs** ([mistercreator.de](https://mistercreator.de))
 
-([Youtube Demo Video]([https://mistercreator.de](https://www.youtube.com/watch?v=wODYOUoLLXE)))
+[Youtube Demo Video](https://www.youtube.com/watch?v=wODYOUoLLXE)
 
 This package adds support for the **FlySky FRM301** RF module (the module that ships with the
 Paladin PL18EV) to EdgeTX 2.12.5. The FRM301 is used as an external **AFHDS3** module, just like
