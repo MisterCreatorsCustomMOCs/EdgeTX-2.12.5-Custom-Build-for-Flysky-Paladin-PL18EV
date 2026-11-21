@@ -1,736 +1,758 @@
-From b68bb1ae641b69a1bb523643832329bef81c9448 Mon Sep 17 00:00:00 2001
+From 9f41122122f04eb589f3288ef65d7bcb7f464ad2 Mon Sep 17 00:00:00 2001
 From: MisterCreator <mr.creator.gta5@gmail.com>
-Date: Thu, 5 Nov 2026 19:27:15 +0100
-Subject: [PATCH] feat(pl18ev): support FlySky FRM301 as external AFHDS3 module
+Date: Thu, 19 Nov 2026 17:57:40 +0100
+Subject: [PATCH] refactor(afhds3): FRM301 as its own driver, detected
+ automatically
 
-The FRM301 in the Paladin EV module bay uses the same port as the FRM303
-but speaks the FlySkyOS variant of AFHDS3 (device address 2): the module
-requests its configuration from the radio, uses different MODULE_MODE
-values and keeps no bindings itself.
+Rework of the FRM301 support after review:
 
-- detect FRM301/FRM303 automatically, or select the module type in the
-  external module settings
-- answer the module's requests (config parts 1-3, receiver block)
-- bind like FlySkyOS: restart the module, push the config, store the
-  receiver block (incl. receiver ID) returned by the module
-- store receiver block and module options in the model (user data), so
-  the receiver reconnects after a restart
-- one way / two way selection, 2.5 ms frame period like FlySkyOS
-
-Enabled by PL18EV_FRM301 (default ON).
+- the FRM301 (FlySky firmware variant of AFHDS3) is a separate driver
+  (afhds3_frm301.cpp) instead of conditional code inside the FRM303
+  driver; config, failsafe, channel and telemetry code is shared
+- the AFHDS3 driver detects the module type from the source address of
+  the received frames and hands the port over; while no module has
+  answered, both are tried in turn
+- no build option: available on all targets with AFHDS3 and a UART
+  module port (e.g. PL18, PL18EV), no "RF module" selection in the UI
+- the FRM301 driver decides itself when it has a frame to send instead
+  of skipping frames; requests of the module are answered from the
+  receive path like the FRM303 driver answers ACKs, or in the next period
+- own frame and receive buffers, no change to transport, pulses or
+  telemetry buffer sizes
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01JtPRHfcjthyC8ptCnBrhPD
 ---
- .../gui/colorlcd/module/afhds3_options.cpp    |   5 +
- .../gui/colorlcd/module/afhds3_settings.cpp   |  27 +
- radio/src/main.cpp                            |  10 +
- radio/src/pulses/afhds3.cpp                   | 783 +++++++++++++++++-
- radio/src/pulses/afhds3_config.h              |   5 +
- radio/src/pulses/afhds3_module.h              |   4 +
- radio/src/pulses/afhds3_transport.cpp         |  67 ++
- radio/src/pulses/afhds3_transport.h           |  35 +
- radio/src/pulses/pulses.h                     |   3 +
- radio/src/targets/pl18/CMakeLists.txt         |   9 +
- radio/src/telemetry/telemetry.h               |   5 +-
- 11 files changed, 949 insertions(+), 4 deletions(-)
+ .../gui/colorlcd/module/afhds3_options.cpp    |   4 +-
+ .../gui/colorlcd/module/afhds3_settings.cpp   |  17 +
+ .../src/gui/colorlcd/module/afhds3_settings.h |   1 +
+ radio/src/main.cpp                            |   9 +
+ radio/src/pulses/afhds3.cpp                   | 316 ++++++--
+ radio/src/pulses/afhds3.h                     |   4 +
+ radio/src/pulses/afhds3_config.h              |   3 +
+ radio/src/pulses/afhds3_frm301.cpp            | 727 ++++++++++++++++++
+ radio/src/pulses/afhds3_frm301.h              | 176 +++++
+ radio/src/targets/common/arm/CMakeLists.txt   |   1 +
+ 10 files changed, 1183 insertions(+), 75 deletions(-)
+ create mode 100644 radio/src/pulses/afhds3_frm301.cpp
+ create mode 100644 radio/src/pulses/afhds3_frm301.h
 
 diff --git a/radio/src/gui/colorlcd/module/afhds3_options.cpp b/radio/src/gui/colorlcd/module/afhds3_options.cpp
-index 6dd9150d7..2d0d10215 100644
+index 6dd9150d7..d9fe7ffdf 100644
 --- a/radio/src/gui/colorlcd/module/afhds3_options.cpp
 +++ b/radio/src/gui/colorlcd/module/afhds3_options.cpp
-@@ -138,7 +138,12 @@ AFHDS3_Options::AFHDS3_Options(uint8_t moduleIdx) : Page(ICON_MODEL_SETUP)
+@@ -138,7 +138,9 @@ AFHDS3_Options::AFHDS3_Options(uint8_t moduleIdx) : Page(ICON_MODEL_SETUP)
    header->setTitle(title);
  
    title = "AFHDS3 (";
-+#if defined(AFHDS3_FRM301_EXT)
+-  title += (moduleIdx == INTERNAL_MODULE ? "INRM301" : "FRM303");
 +  title += (moduleIdx == INTERNAL_MODULE ? "INRM301"
-+            : afhds3::isFRM301(moduleIdx) ? "FRM301" : "FRM303");
-+#else
-   title += (moduleIdx == INTERNAL_MODULE ? "INRM301" : "FRM303");
-+#endif
++            : afhds3::isFRM301(moduleIdx) ? "FRM301"
++                                          : "FRM303");
    title += ")";
    header->setTitle2(title);
  
 diff --git a/radio/src/gui/colorlcd/module/afhds3_settings.cpp b/radio/src/gui/colorlcd/module/afhds3_settings.cpp
-index 1f86e9e0c..5c370ee9a 100644
+index 1f86e9e0c..fd34e5ef0 100644
 --- a/radio/src/gui/colorlcd/module/afhds3_settings.cpp
 +++ b/radio/src/gui/colorlcd/module/afhds3_settings.cpp
-@@ -64,6 +64,33 @@ AFHDS3Settings::AFHDS3Settings(Window* parent, const FlexGridLayout& g,
-     return std::string(msg);
+@@ -94,6 +94,16 @@ AFHDS3Settings::AFHDS3Settings(Window* parent, const FlexGridLayout& g,
+     return 0;
    });
  
-+#if defined(AFHDS3_FRM301_EXT)
 +  if (moduleIdx == EXTERNAL_MODULE) {
-+    // module type in the bay (stored in afhds3.reserved)
-+    line = newLine(grid);
-+    new StaticText(line, rect_t{}, "RF module");
-+    static const char* const frmTypes[] = {"Auto", "FRM303", "FRM301"};
-+    new Choice(line, rect_t{}, frmTypes, 0, 2,
-+               [=]() -> int { return md->afhds3.reserved; },
-+               [=](int v) {
-+                 md->afhds3.reserved = v;
-+                 SET_DIRTY();
-+               });
-+
-+    // FRM301 two way (telemetry): sent in the receiver block, without it the
-+    // module binds one way
-+    line = newLine(grid);
-+    new StaticText(line, rect_t{}, "Two way");
-+    static const char* const twTypes[] = {"No (one way)", "Yes"};
-+    new Choice(line, rect_t{}, twTypes, 0, 1,
-+               [=]() -> int { return md->afhds3.telemetry; },
-+               [=](int v) {
-+                 md->afhds3.telemetry = v;
-+                 SET_DIRTY();
-+               });
++    // FRM301: one way / two way (the FRM303 reports it in its config)
++    afhds3TelemetryLine = line = newLine(grid);
++    new StaticText(line, rect_t{}, STR_TELEMETRY_TYPE);
++    new Choice(line, rect_t{},
++               std::vector<std::string>{STR_AFHDS3_ONE_TO_MANY,
++                                        STR_AFHDS3_ONE_TO_ONE_TELEMETRY},
++               0, 1, GET_SET_DEFAULT(md->afhds3.telemetry));
 +  }
-+#endif
 +
-   // TYPE
-   line = newLine(grid);
-   afhds3TypeLabel =
+   bool hasPowerOption = false;
+   int maxPower;
+   if (moduleIdx == INTERNAL_MODULE) {
+@@ -129,6 +139,7 @@ AFHDS3Settings::AFHDS3Settings(Window* parent, const FlexGridLayout& g,
+ 
+ void AFHDS3Settings::hideAFHDS3Options()
+ {
++  if (afhds3TelemetryLine) afhds3TelemetryLine->hide();
+   afhds3StatusLabel->hide();
+   afhds3StatusText->hide();
+   afhds3TypeLabel->hide();
+@@ -141,6 +152,12 @@ void AFHDS3Settings::showAFHDS3Options()
+   afhds3StatusText->show();
+   afhds3TypeLabel->show();
+   afhds3TypeForm->show();
++  if (afhds3TelemetryLine) {
++    if (afhds3::isFRM301(moduleIdx))
++      afhds3TelemetryLine->show();
++    else
++      afhds3TelemetryLine->hide();
++  }
+   afhds3PhyMode->update();
+   afhds3Emi->update();
+   if (moduleIdx == EXTERNAL_MODULE) {
+diff --git a/radio/src/gui/colorlcd/module/afhds3_settings.h b/radio/src/gui/colorlcd/module/afhds3_settings.h
+index 30912994a..e75a161e8 100644
+--- a/radio/src/gui/colorlcd/module/afhds3_settings.h
++++ b/radio/src/gui/colorlcd/module/afhds3_settings.h
+@@ -41,6 +41,7 @@ class AFHDS3Settings : public Window, public ModuleOptions
+   Choice *afhds3PhyMode = nullptr;
+   Choice *afhds3Emi = nullptr;
+   Choice *afhds3RfPower = nullptr;
++  Window* afhds3TelemetryLine = nullptr;  // FRM301 only
+   void hideAFHDS3Options();
+   void showAFHDS3Options();
+ 
 diff --git a/radio/src/main.cpp b/radio/src/main.cpp
-index 7c10d2e77..f27d4368f 100644
+index 7c10d2e77..1ff1768c4 100644
 --- a/radio/src/main.cpp
 +++ b/radio/src/main.cpp
-@@ -568,10 +568,20 @@ void initLoggingTimer();
+@@ -26,6 +26,10 @@
+ #include "hal/audio_driver.h"
  
- __attribute__((weak)) void customUIActions() {}
- 
-+#if defined(AFHDS3_FRM301_EXT)
-+namespace afhds3 { void frmBackgroundTask(); }
-+#endif
+ #include "edgetx.h"
 +
- void perMain()
++#if defined(AFHDS3)
++#include "pulses/afhds3.h"
++#endif
+ #include "lua/lua_states.h"
+ 
+ #if defined(COLORLCD)
+@@ -572,6 +576,11 @@ void perMain()
  {
    DEBUG_TIMER_START(debugTimerPerMain1);
  
-+#if defined(AFHDS3_FRM301_EXT)
-+  // FRM301: store receiver block / module options in the model from the
-+  // UI task (allocates memory, not allowed in the mixer task)
-+  afhds3::frmBackgroundTask();
++#if defined(AFHDS3)
++  // FRM301: store receiver block / options in the model (UI task only)
++  afhds3::storeModelData();
 +#endif
 +
    checkSpeakerVolume();
  
    if (!usbPlugged() || (getSelectedUsbMode() == USB_UNSELECTED_MODE)) {
 diff --git a/radio/src/pulses/afhds3.cpp b/radio/src/pulses/afhds3.cpp
-index 5f57b57dc..1a8e697a4 100644
+index 5f57b57dc..f6ec8618b 100644
 --- a/radio/src/pulses/afhds3.cpp
 +++ b/radio/src/pulses/afhds3.cpp
-@@ -182,8 +182,19 @@ enum MODULE_POWER_SOURCE {
-   EXTERNAL = 0x02,
- };
+@@ -22,6 +22,7 @@
+ #include "afhds3.h"
+ #include "afhds3_transport.h"
+ #include "afhds3_config.h"
++#include "afhds3_frm301.h"
  
-+#if defined(AFHDS3_FRM301_EXT)
-+// FRM301: MODULE_MODE values of the closed (FlySkyOS) protocol - different from
-+// the open protocol! 3 starts the RF hardware test (LED blue/green/red).
-+enum CLOSED_MODE : uint8_t {
-+  CLOSED_STANDBY = 0x01,
-+  CLOSED_RUN = 0x02,
-+  CLOSED_HW_TEST = 0x03,  // RF hardware test (LED red/green/blue, state 0xFF) - never sent
-+};
-+#endif
-+
+ #include "pulses.h"
+ 
+@@ -42,8 +43,6 @@
+ #define FAILSAFE_HOLD 1
+ #define FAILSAFE_CUSTOM 2
+ 
+-#define FAILSAFE_HOLD_VALUE         0x8000
+-#define FAILSAFE_NOPULSES_VALUE     0x8001
+ 
+ #define MAX_NO_OF_MODELS            20
+ 
+@@ -184,6 +183,7 @@ enum MODULE_POWER_SOURCE {
+ 
  enum DeviceAddress {
    TRANSMITTER = 0x01,
-+  FRM301 = 0x02,  // FlySky FRM301 (Paladin EV module bay)
++  FRM301 = 0x02,
    FRM303 = 0x04,
    IRM301 = 0x05,
  };
-@@ -250,7 +261,13 @@ class ProtoState
-    /**
-     * Sends prepared buffers
-     */
--   void sendFrame() { trsp.sendBuffer(); }
-+   void sendFrame()
-+   {
-+#if defined(AFHDS3_FRM301_EXT)
-+     if (skipSend) { skipSend = false; return; }
-+#endif
-+     trsp.sendBuffer();
-+   }
+@@ -371,11 +371,108 @@ static const COMMAND periodicRequestCommands[] =
  
-    /**
-     * Gets actual module status into provided buffer
-@@ -318,6 +335,69 @@ class ProtoState
-     uint8_t modelID;
-     bool rx_state; //false:disconnect; true:connect
+ static const uint16_t AFHDS3_POWER[] = {56, 68, 80, 96, 108, 120, 132};
  
-+#if defined(AFHDS3_FRM301_EXT)
-+    /*
-+     * FlySky FRM301 (Paladin EV module bay). Same port as the FRM303, but it
-+     * speaks the FlySkyOS ("closed") variant of AFHDS3 with device address 2:
-+     * the module also sends requests to the radio (config parts, receiver
-+     * block), MODULE_MODE values differ and it keeps no bindings itself.
-+     * Auto detection: without a reply the address is toggled until the
-+     * module answers.
-+     */
-+  public:
-+    bool isFRM301() const
-+    {
-+      return (trsp.getAddress() >> 4) != DeviceAddress::FRM303;
-+    }
-+    bool isClosedMode() const { return trsp.closedMode; }
-+    // called from the UI task: store receiver block / options in the model
-+    void storeInModel()
-+    {
-+      if (rxBlockSave) { rxBlockSave = false; saveRxBlock(); }
-+      if (optionsSave) { optionsSave = false; saveClosedOptions(); }
-+    }
++uint8_t phyModeChannels(uint8_t phyMode)
++{
++  return _phyMode_channels[phyMode <= PHYMODE_MAX ? phyMode : 0];
++}
 +
-+  private:
-+    uint8_t getDevAddress() const { return trsp.getAddress() >> 4; }
-+    void handleNoReply();
-+    void setDevAddress(uint8_t dev);
-+    uint8_t selectedDev() const;
-+    bool handleModuleRequest(bool immediate = false);
-+    void modulePowerCycle();
-+    uint8_t buildClosedConfig(uint8_t part, uint8_t* out);
-+    void loadRxBlock();
-+    void saveRxBlock();
-+    void saveClosedOptions();
++uint16_t rfPowerValue(uint8_t level)
++{
++  return AFHDS3_POWER[level % DIM(AFHDS3_POWER)];
++}
 +
-+    bool addrConfirmed;
-+    uint8_t noReplyCount;
-+    uint8_t autoIdx;
-+    uint8_t pollToggle;
-+    bool skipSend;            // keep the line free in this tick
-+    tmr10ms_t lastReqTime;    // last request from the module
-+    uint8_t quietToggle;
-+    uint8_t cfgPush;          // 1..5 = next config push step, 0 = idle
-+    uint8_t cfgKind;          // 1 = bind, 2 = settings only
-+    uint8_t bindStep;         // bind running
-+    tmr10ms_t bindTime;       // last bind push
-+    uint8_t postBind;         // after bind: 1 = push settings, 3 = wait
-+    tmr10ms_t postBindTime;
-+    uint8_t pwrPhase;         // bind restart: 1 = module off, 2 = booting
-+    tmr10ms_t pwrTime;
-+    bool pwrReady;            // module reported state 3/5 after the restart
-+    bool closedLinkUp;        // module up: send channel data continuously
-+    uint8_t chPoll;
-+    uint8_t lastPart;         // last config part requested by the module
-+    uint8_t p2rep;            // repeated requests of config part 2
-+    bool p2NoEndByte;         // part 2 without the FRM301 end byte
-+    bool cmd7030Pending;      // RX command 0x7030 after connect
-+    bool rxBlockNew;          // receiver block received during this bind
-+    volatile bool rxBlockSave;
-+    volatile bool optionsSave;
-+    bool rxBlockValid;
-+    uint8_t rxBlock[168];     // receiver block (bind result incl. RX ID)
-+#endif
-+
-     /**
-      * Command count used for counting actual number of commands sent in run mode
-      */
-@@ -389,6 +469,12 @@ void processTelemetryData(void* ctx, uint8_t data, uint8_t* buffer, uint8_t* len
+ //Static collection of afhds3 object instances by module
+ static ProtoState protoState[MAX_MODULES];
  
- void ProtoState::getStatusString(char* buffer) const
- {
-+#if defined(AFHDS3_FRM301_EXT)
-+  if (trsp.closedMode && (uint8_t)state == 0xFF) {
-+    strcpy(buffer, "HW test");
++/*
++ * The external module can also be a FlySky FRM301, which speaks a different
++ * variant of the protocol (see afhds3_frm301.h). It is detected from the
++ * source address of the frames received: the FRM301 sends requests on its
++ * own after power-on, the FRM303 answers the polls of its driver. As long as
++ * no module has answered, the other driver is tried every 2 s.
++ */
++#define AFHDS3_DETECT_TIMEOUT 200  // 2 s
++
++static Frm301 frm301;
++static etx_module_state_t* extModSt = nullptr;
++static bool extDetect = false;        // external port can receive (UART)
++static volatile bool extFrm301 = false;
++static volatile int8_t extSwitchTo = -1;  // requested driver: 0 FRM303, 1 FRM301
++static volatile bool extConfirmed = false;  // the module answered
++static FrameTransport detectTrsp;
++static uint8_t detectBuffer[192];
++static uint8_t detectCount = 0;
++static volatile tmr10ms_t lastFrameTime = 0;
++
++static bool isExtDetect(etx_module_state_t* mod_st)
++{
++  return extDetect && mod_st == extModSt;
++}
++
++static void useFrm301(bool on)
++{
++  extFrm301 = on;
++  if (on) {
++    frm301.init(extModSt, &g_model.moduleData[EXTERNAL_MODULE]);
++  } else {
++    protoState[EXTERNAL_MODULE].init(
++        EXTERNAL_MODULE, pulsesGetModuleBuffer(EXTERNAL_MODULE), extModSt,
++        DeviceAddress::FRM303 << 4 | DeviceAddress::TRANSMITTER);
++  }
++  // the FRM301 runs with 2.5 ms like the FlySky firmware
++  mixerSchedulerSetPeriod(EXTERNAL_MODULE,
++                          on ? 2500 : AFHDS3_UART_COMMAND_TIMEOUT * 1000);
++  lastFrameTime = get_tmr10ms();
++}
++
++// receive path: source address of valid frames
++static void detectModule(uint8_t byte)
++{
++  if (!detectTrsp.processTelemetryData(byte, detectBuffer, detectCount,
++                                       sizeof(detectBuffer)))
 +    return;
++  uint8_t dst = detectBuffer[1] >> 4;
++  uint8_t src = detectBuffer[1] & 0x0F;
++  detectCount = 0;
++  if (dst != DeviceAddress::TRANSMITTER) return;
++  lastFrameTime = get_tmr10ms();
++  if (src == DeviceAddress::FRM301) {
++    if (!extFrm301) extSwitchTo = 1;
++    extConfirmed = true;
++  } else if (src == DeviceAddress::FRM303) {
++    if (extFrm301) extSwitchTo = 0;
++    extConfirmed = true;
 +  }
-+#endif
-   strcpy(buffer, state <= ModuleState::STATE_READY ? moduleStateText[state]
-                                                    : "Unknown");
- }
-@@ -396,11 +482,23 @@ void ProtoState::getStatusString(char* buffer) const
- void ProtoState::processTelemetryData(uint8_t byte, uint8_t* buffer, uint8_t* len)
++}
++
++// mixer task: switch the driver if needed
++static void checkDetection()
++{
++  int8_t to = extSwitchTo;
++  if (to < 0 && !extConfirmed &&
++      (tmr10ms_t)(get_tmr10ms() - lastFrameTime) >= AFHDS3_DETECT_TIMEOUT) {
++    // no answer yet: try the other module type
++    to = extFrm301 ? 0 : 1;
++  }
++  extSwitchTo = -1;
++  if (to >= 0) {
++    useFrm301(to == 1);
++  }
++}
++
++bool isFRM301(uint8_t module)
++{
++  return module == EXTERNAL_MODULE && extDetect && extFrm301;
++}
++
++void storeModelData()
++{
++  if (isFRM301(EXTERNAL_MODULE)) frm301.storeInModel();
++}
++
+ void getStatusString(uint8_t module, char* buffer)
  {
-   uint8_t maxSize = TELEMETRY_RX_PACKET_SIZE;
--  if (!trsp.processTelemetryData(byte, buffer, *len, maxSize))
-+  if (!trsp.processTelemetryData(byte, buffer, *len, maxSize)) {
-+#if defined(AFHDS3_FRM301_EXT)
-+    // FRM301: answer module requests at once (FlySkyOS does, the module
-+    // only waits a short time); if the port is busy the next tick answers
-+    if (*len == 0 && trsp.closedMode && trsp.modReq.valid && trsp.txIdle())
-+      handleModuleRequest(true);
-+#endif
-     return;
-+  }
- 
-   parseData(buffer, *len);
-   *len = 0;
-+#if defined(AFHDS3_FRM301_EXT)
-+  // FRM301: SET requests of the module (e.g. receiver block 0x05) too
-+  if (trsp.closedMode && trsp.modReq.valid && trsp.txIdle())
-+    handleModuleRequest(true);
-+#endif
++  if (isFRM301(module)) return frm301.getStatusString(buffer);
+   return protoState[module].getStatusString(buffer);
  }
  
- bool ProtoState::isConnected()
-@@ -428,18 +526,114 @@ void setIbusType(uint8_t* ibus_type_buf)
+@@ -383,6 +480,13 @@ void getStatusString(uint8_t module, char* buffer)
+ void processTelemetryData(void* ctx, uint8_t data, uint8_t* buffer, uint8_t* len)
+ {
+   auto mod_st = (etx_module_state_t*)ctx;
++  if (isExtDetect(mod_st)) {
++    detectModule(data);
++    if (extFrm301) {
++      frm301.processData(data);
++      return;
++    }
++  }
+   auto p_state = (ProtoState*)mod_st->user_data;
+   p_state->processTelemetryData(data, buffer, len);
+ }
+@@ -428,6 +532,33 @@ void setIbusType(uint8_t* ibus_type_buf)
    }
  }
  
-+#if defined(AFHDS3_FRM301_EXT)
-+// called from perMain() (UI task): store the receiver block / options in the
-+// model - never from the mixer task
-+void frmBackgroundTask()
++void parseTelemetryData(uint8_t* telemetry, const uint8_t* end)
 +{
-+  protoState[EXTERNAL_MODULE].storeInModel();
-+}
++  while (telemetry < end) {
 +
-+// switch the module bay off; setupFrame() switches it on again after 300 ms
-+void ProtoState::modulePowerCycle()
-+{
-+  modulePortSetPower(module_index, 0);
-+  pwrPhase = 1;
-+  pwrReady = false;
-+  pwrTime = get_tmr10ms();
-+  closedLinkUp = false;
-+  cfgPush = 0;
-+  lastPart = 0;
-+  lastReqTime = 0;
-+  trsp.modReq.valid = false;
-+  state = ModuleState::STATE_NOT_READY;
-+  clearFrameData();
++    uint8_t len = telemetry[0];
++    if (len < 4 || telemetry + len > end)
++    {
++      break;
++    }
++    telemetry[0] = 0;
++    uint8_t ibus_version = SES_NPT_IBUS1_IN;
++    for(uint8_t i = 0; i < SES_NPT_NB_MAX_PORTS; i++) {
++      // If ibus2 is configured, ignore ibus1.
++      if (ibus_type[i] == SES_NPT_IBUS2 || ibus_type[i] == SES_NPT_IBUS2_HUB_PORT) {
++        ibus_version = SES_NPT_IBUS2;
++        break;
++      }
++    }
++    if (ibus_version == afhds3::SES_NPT_IBUS2) {
++      ::processFlySkyIbus2AFHDS3Sensor(telemetry, len-3);
++    } else {
++      ::processFlySkyAFHDS3Sensor(telemetry, len-3);
++    }
++    telemetry += len;
++  }
 +}
-+#endif
 +
  void ProtoState::setupFrame()
  {
-+#if defined(AFHDS3_FRM301_EXT)
-+  if (module_index == EXTERNAL_MODULE) {
-+    uint8_t want = selectedDev();
-+    if (want && want != getDevAddress()) {
-+      setDevAddress(want);
-+      this->state = ModuleState::STATE_NOT_READY;
-+      clearFrameData();
-+    }
-+  }
-+  // FRM301: answer pending requests of the module first
-+  if (trsp.closedMode && handleModuleRequest()) return;
-+  // while the module itself is asking (config phase) keep the line free on
-+  // every second tick, so its requests and our own commands both get through
-+  if (trsp.closedMode && lastReqTime &&
-+      (tmr10ms_t)(get_tmr10ms() - lastReqTime) < 5) {
-+    quietToggle ^= 1;
-+    if (quietToggle) {
-+      skipSend = true;
-+      return;
-+    }
-+  }
-+  // FRM301: push the config like FlySkyOS: 0x04 <kind> part 0..3, for a
-+  // bind (kind 1) followed by 0x05
-+  if (trsp.closedMode && cfgPush > 0 && !trsp.isAwaiting()) {
-+    static uint8_t out[184];
-+    if (cfgPush <= 4) {
-+      uint8_t part = cfgPush - 1;
-+      out[0] = cfgKind;
-+      uint8_t n;
-+      if (part == 0) { out[1] = 0; n = 2; }
-+      else n = 1 + buildClosedConfig(part, out + 1);
-+      trsp.putFrame(COMMAND::MODULE_SET_CONFIG,
-+                    FRAME_TYPE::REQUEST_SET_EXPECT_DATA, out, n);
-+    } else {
-+      trsp.putFrame((COMMAND)0x05, FRAME_TYPE::REQUEST_SET_EXPECT_DATA);
-+    }
-+    cfgPush = (cfgPush >= 5 || (cfgKind == 2 && cfgPush >= 4)) ? 0 : cfgPush + 1;
-+    return;
-+  }
-+  // FRM301 bind restart: module bay off for 300 ms, then on again - the
-+  // module boots and asks for its config like after power-on
-+  if (pwrPhase == 1) {
-+    if ((tmr10ms_t)(get_tmr10ms() - pwrTime) < 30) {
-+      skipSend = true;
-+      return;
-+    }
-+    modulePortSetPower(module_index, 1);
-+    pwrPhase = 2;
-+    pwrTime = get_tmr10ms();
-+    state = ModuleState::STATE_NOT_READY;
-+    clearFrameData();
-+    skipSend = true;
-+    return;
-+  }
-+#endif
    bool trsp_error = false;
-   if (trsp.handleRetransmissions(trsp_error)) return;
+@@ -586,6 +717,9 @@ void ProtoState::setupFrame()
  
-   if (trsp_error) {
-+#if defined(AFHDS3_FRM301_EXT)
-+    // FRM301: the module is busy with its own requests, our poll just was
-+    // not answered - keep the state it reported
-+    if (!(trsp.closedMode && lastReqTime &&
-+          (tmr10ms_t)(get_tmr10ms() - lastReqTime) < 50))
-+#endif
-     this->state = ModuleState::STATE_NOT_READY;
-     clearFrameData();
-+#if defined(AFHDS3_FRM301_EXT)
-+    handleNoReply();
-+#endif
-   }
- 
-   if (this->state == ModuleState::STATE_NOT_READY) {
- //     TRACE("AFHDS3 [GET MODULE READY]");
-+#if defined(AFHDS3_FRM301_EXT)
-+    // FRM301: FlySkyOS starts with "get module state" (0x02) instead of 0x01
-+    if (trsp.closedMode && (pollToggle ^= 1)) {
-+      trsp.putFrame(COMMAND::MODULE_STATE, FRAME_TYPE::REQUEST_GET_DATA);
-+      return;
-+    }
-+#endif
-     trsp.putFrame(COMMAND::MODULE_READY, FRAME_TYPE::REQUEST_GET_DATA);
-     return;
-   }
-@@ -447,12 +641,75 @@ void ProtoState::setupFrame()
-   // Process backlog, not check states
-   if (trsp.processQueue()) return;
- 
-+#if defined(AFHDS3_FRM301_EXT)
-+  if (trsp.closedMode && cmd7030Pending && (uint8_t)state == 4 && !cfgPush) {
-+    cmd7030Pending = false;
-+    uint8_t d[4] = {0x30, 0x70, 0x01, 0x01};
-+    trsp.putFrame(COMMAND::SEND_COMMAND, FRAME_TYPE::REQUEST_SET_EXPECT_DATA,
-+                  d, 4);
-+    return;
-+  }
-+#endif
+ uint8_t get_current_rfpower_level( uint8_t module )
+ {
++  // the FRM301 does not report its power: the model setting applies
++  if (isFRM301(module)) return g_model.moduleData[module].afhds3.rfPower;
 +
-   ::ModuleSettingsMode moduleMode = getModuleMode(module_index);
+   int16_t diff_min = protoState[module].RFCurrentPower-rfpowerTable[0];
+   uint8_t power_level = 0;
+   for( uint8_t i=1; i<7; i++ )
+@@ -765,30 +899,7 @@ void ProtoState::parseData(uint8_t* rxBuffer, uint8_t rxBufferCount)
+         uint8_t* telemetry = &responseFrame->value;
  
-+#if defined(AFHDS3_FRM301_EXT)
-+  if (trsp.closedMode && moduleMode == ::ModuleSettingsMode::MODULE_MODE_BIND &&
-+      bindStep == 1 &&
-+      ((uint8_t)state == 4 || (rxBlockNew && (uint8_t)state != 2))) {
-+    // receiver bound (module sent the receiver block): leave bind mode,
-+    // the NORMAL branch then hands the block to the module
-+    setModuleMode(module_index, ::ModuleSettingsMode::MODULE_MODE_NORMAL);
-+    moduleMode = ::ModuleSettingsMode::MODULE_MODE_NORMAL;
-+  }
-+#endif
-   if (moduleMode == ::ModuleSettingsMode::MODULE_MODE_BIND) {
-     if (state != STATE_BINDING) {
- //       TRACE("AFHDS3 [BIND]");
-       applyConfigFromModel();
-+#if defined(AFHDS3_FRM301_EXT)
-+      if (trsp.closedMode) {
-+        // FRM301 bind like FlySkyOS: push the whole config as kind 1
-+        // (0x04 <1> part 0..3) followed by 0x05 - this makes the module
-+        // bind (state 2, LED fast green). Repeated every 3 s until the
-+        // module reports binding (2) or connected (4).
-+        uint8_t st = (uint8_t)state;
-+        if (bindStep == 0) {
-+          // restart the module first (power off/on): it only starts a
-+          // bind reliably right after power-on
-+          rxBlockNew = false;
-+          postBind = 0;
-+          bindStep = 1;
-+          modulePowerCycle();
-+          skipSend = true;
-+          return;
-+        }
-+        if (pwrPhase == 2) {
-+          // module booting: it fetches its config (part 1..3) and reports
-+          // state 3 or 5 - bind 1.5 s later (at the latest after 6 s)
-+          bool up = (lastPart == 3 && cfgPush == 0 && (st == 3 || st == 5));
-+          if (up && !pwrReady) {
-+            pwrReady = true;
-+            pwrTime = get_tmr10ms();
-+          } else if ((pwrReady && (tmr10ms_t)(get_tmr10ms() - pwrTime) >= 150) ||
-+                     (!pwrReady && (tmr10ms_t)(get_tmr10ms() - pwrTime) >= 600)) {
-+            pwrPhase = 0;
-+            bindTime = get_tmr10ms() - 300;  // push now
-+          }
-+        }
-+        if (pwrPhase == 0 && st != 2 && st != 4 && cfgPush == 0 &&
-+            (tmr10ms_t)(get_tmr10ms() - bindTime) >= 300) {
-+          bindTime = get_tmr10ms();
-+          cfgKind = 1;
-+          cfgPush = 1;
-+          return;
-+        }
-+        // otherwise fall through to the normal polling below - NOT into the
-+        // open protocol bind (its config is garbage for the closed module
-+        // and its MODE 2 = BIND means RUN here: it stopped the binding)
-+      }
-+      if (!trsp.closedMode) {
-+#endif
+         if (telemetry[0] == 0x22) {
+-          telemetry++;
+-          while (telemetry < rxBuffer + rxBufferCount) {
+-
+-            uint8_t len = telemetry[0];
+-            if (len < 4 || telemetry + len > rxBuffer + rxBufferCount)
+-            {
+-              break;
+-            }
+-            telemetry[0] = 0;
+-            uint8_t ibus_version = SES_NPT_IBUS1_IN;
+-            for(uint8_t i = 0; i < SES_NPT_NB_MAX_PORTS; i++) {
+-              // If ibus2 is configured, ignore ibus1.
+-              if (ibus_type[i] == SES_NPT_IBUS2 || ibus_type[i] == SES_NPT_IBUS2_HUB_PORT) {
+-                ibus_version = SES_NPT_IBUS2;
+-                break;
+-              }
+-            }
+-            if (ibus_version == afhds3::SES_NPT_IBUS2) {
+-              ::processFlySkyIbus2AFHDS3Sensor(telemetry, len-3);
+-            } else {
+-              ::processFlySkyAFHDS3Sensor(telemetry, len-3);
+-            }
+-            telemetry += len;
+-          }
++          parseTelemetryData(telemetry + 1, rxBuffer + rxBufferCount);
+         }
+       }
+         break;
+@@ -1074,10 +1185,10 @@ bool ProtoState::syncSettings()
+   return false;
+ }
  
-       trsp.putFrame(COMMAND::MODULE_SET_CONFIG,
-                      FRAME_TYPE::REQUEST_SET_EXPECT_DATA, cfg.buffer,
-@@ -461,12 +718,53 @@ void ProtoState::setupFrame()
-       trsp.enqueue(COMMAND::MODULE_MODE, FRAME_TYPE::REQUEST_SET_EXPECT_DATA, true,
-                    (uint8_t)MODULE_MODE_E::BIND);
-       return;
-+#if defined(AFHDS3_FRM301_EXT)
-+      }
-+#endif
-     }
+-void ProtoState::sendChannelsData()
++uint8_t channelsPayload(const ModuleData* md, uint8_t phyMode, uint8_t* out)
+ {
+-  uint8_t channels_start = moduleData->channelsStart;
+-  uint8_t channelsCount = 8 + moduleData->channelsCount;
++  uint8_t channels_start = md->channelsStart;
++  uint8_t channelsCount = 8 + md->channelsCount;
+   uint8_t channels_last = channels_start + channelsCount;
+ 
+   int16_t buffer[AFHDS3_MAX_CHANNELS + 1] = {0};
+@@ -1085,17 +1196,26 @@ void ProtoState::sendChannelsData()
+   uint8_t* header = (uint8_t*)buffer;
+   header[0] = CHANNELS_DATA_MODE::CHANNELS;
+ 
+-  uint8_t channels = _phyMode_channels[cfg.v0.PhyMode];
++  uint8_t channels = _phyMode_channels[phyMode];
+   header[1] = channels;
+ 
+   for (uint8_t channel = channels_start, index = 1; channel < channels_last;
+        channel++, index++) {
+-    int16_t channelValue = convert(::getChannelValue(channel));
++    int16_t channelValue = channelToAfhds3(::getChannelValue(channel));
+     buffer[index] = channelValue;
    }
-   else if (moduleMode == ::ModuleSettingsMode::MODULE_MODE_RANGECHECK) {
-     TRACE("AFHDS3 [RANGE CHECK] not supported");
-   }
-   else if (moduleMode == ::ModuleSettingsMode::MODULE_MODE_NORMAL) {
-+#if defined(AFHDS3_FRM301_EXT)
-+    if (trsp.closedMode && bindStep) {
-+      // bind ended
-+      bindStep = 0;
-+      if (pwrPhase == 2) pwrPhase = 0;
-+      if (rxBlockNew) {
-+        // bound: give the module the new receiver block (config part 3)
-+        postBind = 1;
-+      } else {
-+        uint8_t mode = CLOSED_RUN;
-+        trsp.putFrame(COMMAND::MODULE_MODE,
-+                      FRAME_TYPE::REQUEST_SET_EXPECT_DATA, &mode, 1);
-+        return;
-+      }
-+    }
-+    if (trsp.closedMode && postBind) {
-+      // after bind: FlySkyOS only stores the receiver block and treats the
-+      // module as connected - it sends nothing. Wait up to 5 s for state 4
-+      // (Connected), otherwise MODE 2 (run) once.
-+      if (postBind == 1) {
-+        // the new receiver block (with ID) as settings, kind 2 (no 0x05)
-+        cfgKind = 2;
-+        cfgPush = 1;
-+        postBind = 3;
-+        postBindTime = get_tmr10ms();
-+        return;
-+      } else if (cfgPush) {
-+      } else if ((uint8_t)state == 4) {
-+        postBind = 0;
-+      } else if ((tmr10ms_t)(get_tmr10ms() - postBindTime) >= 500) {
-+        postBind = 0;
-+        uint8_t mode = CLOSED_RUN;
-+        trsp.putFrame(COMMAND::MODULE_MODE,
-+                      FRAME_TYPE::REQUEST_SET_EXPECT_DATA, &mode, 1);
-+        return;
-+      }
-+    }
-+#endif
  
-     // If module is ready but not started
-     if (this->state == ModuleState::STATE_READY) {
-@@ -476,6 +774,10 @@ void ProtoState::setupFrame()
++  uint8_t len = (channels + 1) * 2;
++  std::memcpy(out, buffer, len);
++  return len;
++}
++
++void ProtoState::sendChannelsData()
++{
++  uint8_t buffer[(AFHDS3_MAX_CHANNELS + 1) * 2];
++  uint8_t len = channelsPayload(moduleData, cfg.v0.PhyMode, buffer);
+   trsp.putFrame(COMMAND::CHANNELS_FAILSAFE_DATA, FRAME_TYPE::REQUEST_SET_NO_RESP,
+-           (uint8_t*)buffer, (channels + 1) * 2);
++           buffer, len);
+ }
  
-     // ModelID change detection, if changed => STATE_STANDBY => Set ModelID => RUN mode => STATE_SYNC_XXX
-     uint8_t newModelID = g_model.header.modelId[module_index] % MAX_NO_OF_MODELS;  // Rotate the model ID when exceed no. of stored models
-+#if defined(AFHDS3_FRM301_EXT)
-+    // FRM301: the FlySkyOS protocol has no MODEL_ID command (0x2F)
-+    if (trsp.closedMode) modelID = newModelID;
-+#endif
-     if (modelID != newModelID)
-     {
-       if (this->state != ModuleState::STATE_STANDBY) {
-@@ -497,6 +799,9 @@ void ProtoState::setupFrame()
-       cmdCount = 0;
- //      requestInfoAndRun(true);
-       auto mode = (uint8_t)MODULE_MODE_E::RUN;
-+#if defined(AFHDS3_FRM301_EXT)
-+      if (trsp.closedMode) mode = CLOSED_RUN;
-+#endif
-       trsp.putFrame(COMMAND::MODULE_MODE, FRAME_TYPE::REQUEST_SET_EXPECT_DATA, &mode, 1);
-       return;
-     }
-@@ -506,6 +811,9 @@ void ProtoState::setupFrame()
-       TRACE("AFHDS3 [EXIT BIND]");
- //      modelcfgGet = true;
-       auto mode = (uint8_t)MODULE_MODE_E::RUN;
-+#if defined(AFHDS3_FRM301_EXT)
-+      if (trsp.closedMode) mode = CLOSED_RUN;
-+#endif
-       trsp.putFrame(COMMAND::MODULE_MODE, FRAME_TYPE::REQUEST_SET_EXPECT_DATA, &mode, 1);
-       trsp.enqueue(COMMAND::MODULE_GET_CONFIG, FRAME_TYPE::REQUEST_GET_DATA);
-       return;
-@@ -517,6 +825,11 @@ void ProtoState::setupFrame()
-     return;
-   }*/
+ void ProtoState::stop()
+@@ -1105,65 +1225,75 @@ void ProtoState::stop()
+   trsp.putFrame(COMMAND::MODULE_MODE, FRAME_TYPE::REQUEST_SET_EXPECT_DATA, &mode, 1);
+ }
  
-+#if defined(AFHDS3_FRM301_EXT)
-+  // FRM301: no open protocol extras (virtual failsafe, RX commands 0x0C with
-+  // open protocol codes) - FlySkyOS sends only channels and state polls
-+  if (trsp.closedMode) cmdCount = 0;
-+#endif
-   if (cmdCount++ >= 150) {
+-void ProtoState::resetConfig(uint8_t version)
++void resetConfig(Config_u* cfg, uint8_t version)
+ {
+-  memclear(&cfg, sizeof(cfg));
+-  cfg.version = version;
++  memclear(cfg, sizeof(*cfg));
++  cfg->version = version;
  
-     cmdCount = 0;
-@@ -552,6 +865,32 @@ void ProtoState::setupFrame()
- 
-   // Sync settings when dirty flag is set
-   auto *cfg = this->getConfig();
-+#if defined(AFHDS3_FRM301_EXT)
-+  if (trsp.closedMode) {
-+    clearDirtyFlag(DC_RX_CMD_TX_PWR);
-+    // module options changed in the options page (bus type, PWM ...):
-+    // store them in the model and hand them to the module as settings
-+    // (config kind 2), like FlySkyOS after a settings change
-+    const uint32_t optMask =
-+        (1u << DC_RX_CMD_FAILSAFE_VALUE) | (1u << DC_RX_CMD_FAILSAFE_TIME) |
-+        (1u << DC_RX_CMD_RSSI_CHANNEL_SETUP) |
-+        (1u << DC_RX_CMD_OUT_PWM_PPM_MODE) | (1u << DC_RX_CMD_FREQUENCY_V0) |
-+        (1u << DC_RX_CMD_PORT_TYPE_V1) | (1u << DC_RX_CMD_FREQUENCY_V1) |
-+        (1u << DC_RX_CMD_BUS_TYPE_V0) | (1u << DC_RX_CMD_IBUS_SETUP) |
-+        (1u << DC_RX_CMD_BUS_FAILSAFE);
-+    bool optChanged = (cfg->others.dirtyFlag & optMask) != 0;
-+    cfg->others.dirtyFlag = 0;  // the open protocol RX commands are not used
-+    if (optChanged) {
-+      optionsSave = true;
-+      uint8_t st = (uint8_t)state;
-+      if (!cfgPush && !bindStep && (st == 3 || st == 4 || st == 5)) {
-+        cfgKind = 2;
-+        cfgPush = 1;
-+        return;
-+      }
-+    }
-+  }
-+#endif
-   if (checkDirtyFlag(DC_RX_CMD_TX_PWR))
-   {
- //     TRACE("AFHDS3 [RX_CMD_TX_PWR] %d", AFHDS3_POWER[moduleData->afhds3.rfPower] / 4);
-@@ -572,13 +911,33 @@ void ProtoState::setupFrame()
- 
-   if (isConnected()) {
-     // Sync config, with commands
-+#if defined(AFHDS3_FRM301_EXT)
-+    if (!trsp.closedMode) {
-+#endif
-     if (syncSettings()) { return; }
- 
-     if (sensorCalibration()) { return; }
-+#if defined(AFHDS3_FRM301_EXT)
-+    }
-+#endif
- 
-     // Send channels data
-     sendChannelsData();
+-  if (cfg.version == 1) {
+-    cfg.v1.SignalStrengthRCChannelNb = 0xFF;
+-    cfg.v1.FailsafeTimeout = 500;
++  if (cfg->version == 1) {
++    cfg->v1.SignalStrengthRCChannelNb = 0xFF;
++    cfg->v1.FailsafeTimeout = 500;
+     for (int i = 0; i < SES_NB_MAX_CHANNELS; i++)
+-      cfg.v1.PWMFrequenciesV1.PWMFrequencies[i] = 50;
++      cfg->v1.PWMFrequenciesV1.PWMFrequencies[i] = 50;
    } else {
-+#if defined(AFHDS3_FRM301_EXT)
-+    // FRM301: FlySkyOS sends the channel data in every mixer cycle as soon
-+    // as the module is up - also while binding and while it searches its
-+    // receiver - and asks the state only about once per second
-+    if (trsp.closedMode && closedLinkUp && pwrPhase == 0) {
-+      if (++chPoll >= 100) {
-+        chPoll = 0;
-+        trsp.putFrame(MODULE_STATE, FRAME_TYPE::REQUEST_GET_DATA);
-+      } else {
-+        sendChannelsData();
-+      }
+-    cfg.v0.SignalStrengthRCChannelNb = 0xFF;
+-    cfg.v0.FailsafeTimeout = 500;
+-    cfg.v0.PWMFrequency.Frequency = 50;
++    cfg->v0.SignalStrengthRCChannelNb = 0xFF;
++    cfg->v0.FailsafeTimeout = 500;
++    cfg->v0.PWMFrequency.Frequency = 50;
+   }
+ }
+ 
+-void ProtoState::applyConfigFromModel()
++void ProtoState::resetConfig(uint8_t version)
++{
++  afhds3::resetConfig(&cfg, version);
++}
++
++void configFromModel(Config_u* cfg, const ModuleData* md)
+ {
+   uint8_t version = 0;
+-#if defined(SIMU)
+-  // TODO: work out why this is not initialised in some cases
+-  if (moduleData == nullptr) return;
+-#endif
+-  if (moduleData->afhds3.phyMode >= ROUTINE_FLCR1_18CH) {
++  if (md->afhds3.phyMode >= ROUTINE_FLCR1_18CH) {
+     version = 1;
+   }
+ 
+-  if (version != cfg.version) {
+-    resetConfig(version);
++  if (version != cfg->version) {
++    resetConfig(cfg, version);
+   }
+ 
+-  if (cfg.version == 1) {
+-    cfg.v1.EMIStandard = moduleData->afhds3.emi;
+-    cfg.v1.IsTwoWay = moduleData->afhds3.telemetry;
+-    cfg.v1.PhyMode = moduleData->afhds3.phyMode;
++  if (cfg->version == 1) {
++    cfg->v1.EMIStandard = md->afhds3.emi;
++    cfg->v1.IsTwoWay = md->afhds3.telemetry;
++    cfg->v1.PhyMode = md->afhds3.phyMode;
+ 
+     // Failsafe
+-    setFailSafe(cfg.v1.FailSafe);
+-    if (moduleData->failsafeMode != FAILSAFE_NOPULSES) {
+-      cfg.v1.FailsafeOutputMode = true;
++    failsafeFromModel(md, cfg->v1.FailSafe);
++    if (md->failsafeMode != FAILSAFE_NOPULSES) {
++      cfg->v1.FailsafeOutputMode = true;
+     } else {
+-      cfg.v1.FailsafeOutputMode = false;
++      cfg->v1.FailsafeOutputMode = false;
+     }
+   } else {
+-    cfg.v0.EMIStandard = moduleData->afhds3.emi;
+-    cfg.v0.IsTwoWay = moduleData->afhds3.telemetry;
+-    cfg.v0.PhyMode = moduleData->afhds3.phyMode;
+-    cfg.v0.ExternalBusType = cfg.others.ExternalBusType==EB_BT_SBUS1 ? EB_BT_SBUS1 : EB_BT_IBUS1;
++    cfg->v0.EMIStandard = md->afhds3.emi;
++    cfg->v0.IsTwoWay = md->afhds3.telemetry;
++    cfg->v0.PhyMode = md->afhds3.phyMode;
++    cfg->v0.ExternalBusType = cfg->others.ExternalBusType==EB_BT_SBUS1 ? EB_BT_SBUS1 : EB_BT_IBUS1;
+     // Failsafe
+-    setFailSafe(cfg.v0.FailSafe);
+-    if (moduleData->failsafeMode != FAILSAFE_NOPULSES) {
+-      cfg.v0.FailsafeOutputMode = true;
++    failsafeFromModel(md, cfg->v0.FailSafe);
++    if (md->failsafeMode != FAILSAFE_NOPULSES) {
++      cfg->v0.FailsafeOutputMode = true;
+     } else {
+-      cfg.v0.FailsafeOutputMode = false;
++      cfg->v0.FailsafeOutputMode = false;
+     }
+   }
+ }
+ 
++void ProtoState::applyConfigFromModel()
++{
++#if defined(SIMU)
++  // TODO: work out why this is not initialised in some cases
++  if (moduleData == nullptr) return;
++#endif
++  configFromModel(&cfg, moduleData);
++}
++
+ uint8_t receiver_type( unsigned long productnumber )
+ {
+   if(PN_FTR10 == productnumber || PN_FGR4 == productnumber || PN_FTR16S == productnumber)
+@@ -1184,7 +1314,7 @@ uint8_t receiver_type( unsigned long productnumber )
+   }
+ }
+ 
+-inline int16_t ProtoState::convert(int channelValue)
++int16_t channelToAfhds3(int channelValue)
+ {
+   //pulseValue = limit<uint16_t>(0, 988 + ((channelValue + 1024) / 2), 0xfff);
+   //988 - 750 = 238
+@@ -1197,28 +1327,33 @@ inline int16_t ProtoState::convert(int channelValue)
+   return ::limit<int16_t>(AFHDS3_FAILSAFE_MIN, channelValue * 10, AFHDS3_FAILSAFE_MAX);
+ }
+ 
+-uint8_t ProtoState::setFailSafe(int16_t* target, uint8_t rfchannelsCount )
++inline int16_t ProtoState::convert(int channelValue)
++{
++  return channelToAfhds3(channelValue);
++}
++
++uint8_t failsafeFromModel(const ModuleData* md, int16_t* target, uint8_t rfchannelsCount)
+ {
+   int16_t pulseValue = 0;
+-  uint8_t channels_start = moduleData->channelsStart;
+-  uint8_t channelsCount = 8 + moduleData->channelsCount;
++  uint8_t channels_start = md->channelsStart;
++  uint8_t channelsCount = 8 + md->channelsCount;
+   uint8_t channels_last = channels_start + channelsCount;
+   std::memset(target, 0, 2*rfchannelsCount );
+   for (uint8_t channel = channels_start, i=0; i<rfchannelsCount && channel < channels_last; channel++, i++) {
+-    if (moduleData->failsafeMode == FAILSAFE_CUSTOM) {
++    if (md->failsafeMode == FAILSAFE_CUSTOM) {
+       if(FAILSAFE_CHANNEL_HOLD==g_model.failsafeChannels[channel]){
+         pulseValue = FAILSAFE_HOLD_VALUE;
+       }else if(FAILSAFE_CHANNEL_NOPULSE==g_model.failsafeChannels[channel]){
+         pulseValue = FAILSAFE_NOPULSES_VALUE;
+       }
+       else{
+-        pulseValue = convert(g_model.failsafeChannels[channel]);
++        pulseValue = channelToAfhds3(g_model.failsafeChannels[channel]);
+       }
+     }
+-    else if (moduleData->failsafeMode == FAILSAFE_HOLD) {
++    else if (md->failsafeMode == FAILSAFE_HOLD) {
+       pulseValue = FAILSAFE_HOLD_VALUE;
+     }
+-    else if (moduleData->failsafeMode == FAILSAFE_NOPULSES) {
++    else if (md->failsafeMode == FAILSAFE_NOPULSES) {
+       pulseValue = FAILSAFE_NOPULSES_VALUE;
+     }
+     else {
+@@ -1230,14 +1365,22 @@ uint8_t ProtoState::setFailSafe(int16_t* target, uint8_t rfchannelsCount )
+   return (uint8_t) (AFHDS3_MAX_CHANNELS);
+ }
+ 
++
++uint8_t ProtoState::setFailSafe(int16_t* target, uint8_t rfchannelsCount)
++{
++  return failsafeFromModel(moduleData, target, rfchannelsCount);
++}
++
+ Config_u* getConfig(uint8_t module)
+ {
++  if (isFRM301(module)) return frm301.getConfig();
+   auto p_state = &protoState[module];
+   return p_state->getConfig();
+ }
+ 
+ void applyModelConfig(uint8_t module)
+ {
++  if (isFRM301(module)) return frm301.applyConfigFromModel();
+   auto p_state = &protoState[module];
+   p_state->applyConfigFromModel();
+ }
+@@ -1287,6 +1430,18 @@ static void* initModule(uint8_t module)
+   p_state->init(module, pulsesGetModuleBuffer(module), mod_st, fAddr);
+   mod_st->user_data = (void*)p_state;
+ 
++  if (module == EXTERNAL_MODULE) {
++    // FRM301 detection needs a port that can receive
++    extModSt = mod_st;
++    extDetect = (params.direction == ETX_Dir_TX_RX);
++    extFrm301 = false;
++    extSwitchTo = -1;
++    extConfirmed = false;
++    detectTrsp.init(detectBuffer, 0);
++    detectCount = 0;
++    lastFrameTime = get_tmr10ms();
++  }
++
+   mixerSchedulerSetPeriod(module, period);
+ 
+   return mod_st;
+@@ -1295,6 +1450,11 @@ static void* initModule(uint8_t module)
+ static void deinitModule(void* ctx)
+ {
+   auto mod_st = (etx_module_state_t*)ctx;
++  if (mod_st == extModSt) {
++    extDetect = false;
++    extFrm301 = false;
++    extModSt = nullptr;
++  }
+   modulePortDeInit(mod_st);
+ }
+ 
+@@ -1306,6 +1466,13 @@ static void sendPulses(void* ctx, uint8_t* buffer, int16_t* channels,
+   (void)nChannels;
+ 
+   auto mod_st = (etx_module_state_t*)ctx;
++  if (isExtDetect(mod_st)) {
++    checkDetection();
++    if (extFrm301) {
++      if (frm301.setupFrame()) frm301.sendFrame();
 +      return;
 +    }
-+#endif
-     //default frame - request state
-     trsp.putFrame(MODULE_STATE, FRAME_TYPE::REQUEST_GET_DATA);
-   }
-@@ -611,6 +970,40 @@ void ProtoState::init(uint8_t moduleIndex, void* buffer,
-   moduleData = &g_model.moduleData[module_index];
-   state = ModuleState::STATE_NOT_READY;
-   modelID = 0xff;  // Valid range 0-19
-+#if defined(AFHDS3_FRM301_EXT)
-+  addrConfirmed = false;
-+  noReplyCount = 0;
-+  autoIdx = 0;
-+  pollToggle = 0;
-+  skipSend = false;
-+  lastReqTime = 0;
-+  quietToggle = 0;
-+  cfgPush = 0;
-+  cfgKind = 1;
-+  bindStep = 0;
-+  bindTime = 0;
-+  postBind = 0;
-+  postBindTime = 0;
-+  pwrPhase = 0;
-+  pwrTime = 0;
-+  pwrReady = false;
-+  closedLinkUp = false;
-+  chPoll = 0;
-+  lastPart = 0;
-+  p2rep = 0;
-+  p2NoEndByte = false;
-+  cmd7030Pending = false;
-+  rxBlockNew = false;
-+  rxBlockSave = false;
-+  optionsSave = false;
-+  rxBlockValid = false;
-+  memclear(rxBlock, sizeof(rxBlock));
-+  loadRxBlock();
-+  if (module_index == EXTERNAL_MODULE) {
-+    uint8_t dev = selectedDev();
-+    setDevAddress(dev ? dev : DeviceAddress::FRM303);
 +  }
-+#endif
- //  modelIDSet = false;
-   clearFrameData();
+   auto p_state = (ProtoState*)mod_st->user_data;
+   p_state->setupFrame();
+   p_state->sendFrame();
+@@ -1314,6 +1481,7 @@ static void sendPulses(void* ctx, uint8_t* buffer, int16_t* channels,
+ static bool txCompleted(void* ctx)
+ {
+   auto mod_st = (etx_module_state_t*)ctx;
++  if (isExtDetect(mod_st) && extFrm301) return true;
+   auto p_state = (ProtoState*)mod_st->user_data;
+   return !p_state->fifoFull();
  }
-@@ -641,12 +1034,43 @@ void ProtoState::setState(ModuleState state)
+diff --git a/radio/src/pulses/afhds3.h b/radio/src/pulses/afhds3.h
+index b2b66fe76..c83214f43 100644
+--- a/radio/src/pulses/afhds3.h
++++ b/radio/src/pulses/afhds3.h
+@@ -75,4 +75,8 @@ extern etx_proto_driver_t ProtoDriver;
+ void getStatusString(uint8_t module, char* buffer);
+ void processTelemetryData(uint8_t data, uint8_t module);
  
-   uint8_t oldState = this->state;
-   this->state = state;
--  if (oldState == ModuleState::STATE_BINDING) {
-+#if defined(AFHDS3_FRM301_EXT)
-+  if (trsp.closedMode) {
-+    uint8_t s = (uint8_t)state;
-+    closedLinkUp = (s >= 2 && s <= 5);
-+  }
-+  // FRM301: the module may leave state 2 without a bound receiver, FlySkyOS
-+  // then simply triggers the bind again - so do not end bind here
-+  if (oldState == ModuleState::STATE_BINDING && !trsp.closedMode)
-+#else
-+  if (oldState == ModuleState::STATE_BINDING)
-+#endif
-+  {
-     setModuleMode(module_index, ::ModuleSettingsMode::MODULE_MODE_NORMAL);
-   }
-   if (state == ModuleState::STATE_NOT_READY) {
-     trsp.clear();
-   }
-+#if defined(AFHDS3_FRM301_EXT)
-+  if (trsp.closedMode) {
-+    // FRM301: reactions of FlySkyOS to the state reported by the module
-+    switch ((uint8_t)state) {
-+      case 1:  // module wants its configuration
-+        cfgPush = 1;
-+        cfgKind = 1;
-+        break;
-+      case 4:  // connected: FlySkyOS sends RX command 0x7030 = 1, the
-+               // module answers with 0x0D later
-+        cmd7030Pending = true;
-+        break;
-+      case 5:  // standby: FlySkyOS asks 0x10
-+        trsp.enqueue((COMMAND)0x10, FRAME_TYPE::REQUEST_GET_DATA);
-+        break;
-+      default:
-+        break;
-+    }
-+  }
-+#endif
-   else if (state == ModuleState::STATE_SYNC_RUNNING || state == ModuleState::STATE_SYNC_DONE)
-   {
-     // Get config when switched to STATE_SYNC_XXX
-@@ -673,9 +1097,350 @@ void ProtoState::requestInfoAndRun(bool send)
-   if (send) { trsp.processQueue(); }
- }*/
++// store data of the FRM301 in the model (receiver block, options); must be
++// called from the UI task
++void storeModelData();
++
+ }  // namespace afhds3
+diff --git a/radio/src/pulses/afhds3_config.h b/radio/src/pulses/afhds3_config.h
+index c8ddda25c..71c811eac 100644
+--- a/radio/src/pulses/afhds3_config.h
++++ b/radio/src/pulses/afhds3_config.h
+@@ -167,4 +167,7 @@ union Config_u
+ Config_u* getConfig(uint8_t moduleIdx);
+ void applyModelConfig(uint8_t moduleIdx);
  
-+#if defined(AFHDS3_FRM301_EXT)
++// true if the external module is a FlySky FRM301 (detected automatically)
++bool isFRM301(uint8_t moduleIdx);
++
+ };
+diff --git a/radio/src/pulses/afhds3_frm301.cpp b/radio/src/pulses/afhds3_frm301.cpp
+new file mode 100644
+index 000000000..6d84d36e3
+--- /dev/null
++++ b/radio/src/pulses/afhds3_frm301.cpp
+@@ -0,0 +1,727 @@
 +/*
-+ * FRM301 (FlySkyOS closed protocol): the module requests its configuration
-+ * from the radio with "GET 0x04 <part>". Layout as sent by FlySkyOS
-+ * (PL18EV firmware 1.0.9, verified with a serial capture):
++ * Copyright (C) EdgeTX
++ *
++ * Based on code named
++ *   opentx - https://github.com/opentx/opentx
++ *   th9x - http://code.google.com/p/th9x
++ *   er9x - http://code.google.com/p/er9x
++ *   gruvin9x - http://code.google.com/p/gruvin9x
++ *
++ * License GPLv2: http://www.gnu.org/licenses/gpl-2.0.html
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#include "afhds3_frm301.h"
++
++#include "edgetx.h"
++#include "hal/module_port.h"
++#include "pulses/pulses.h"
++
++namespace afhds3
++{
++
++void setIbusType(uint8_t* ibus_type_buf);
++
++#define FRM301_ADDRESS (0x02 << 4 | 0x01)  // FRM301 <- TRANSMITTER
++#define FRM301_FRAME_SIZE 384  // config part 3 (169 bytes payload), escaped
++#define FRM301_MAX_RETRIES 5
++
++// MODULE_MODE value for "run" (the FRM303 uses 3)
++#define FRM301_MODE_RUN 0x02
++
++// module requests within this time: the module is sending its own requests
++#define FRM301_REQUEST_ACTIVE 5  // 50 ms
++
++#define FRM301_POWER_OFF_TIME 30     // 300 ms module off for a restart
++#define FRM301_BOOT_DELAY 150        // bind 1.5 s after the module came up
++#define FRM301_BOOT_TIMEOUT 600      // ... or 6 s after switching it on
++#define FRM301_BIND_REPEAT 300       // bind push repeated every 3 s
++#define FRM301_POST_BIND_TIMEOUT 500 // wait 5 s for the receiver after bind
++#define FRM301_STATE_POLL 100        // state poll every 100 periods (250 ms)
++
++// receiver block and options are stored in the model as user data
++#define FRM301_UD_RXBLOCK "FRM301|rxBlock"
++#define FRM301_UD_OPTIONS "FRM301|options"
++// stored options: config buffer + ExternalBusType
++#define FRM301_CFG_LEN (sizeof(sDATA_ConfigV1) + 1)
++
++static uint8_t txBuffer[FRM301_FRAME_SIZE] __DMA;
++static uint8_t respBuffer[FRM301_FRAME_SIZE] __DMA;
++static FrameTransport respTrsp;
++
++/*
++ * Configuration as requested by the module ("GET 0x04 <part>") and as sent
++ * for bind / settings ("SET 0x04 <kind> <part data>"):
 + *
 + * part 1 (V1 = Routine/LoRa): 01 01 freq[32]*u16 sync:u32 portTypes[4]
-+ *                             flag 0 0                       (77 bytes)
++ *                             0 0 0                          (77 bytes)
 + * part 1 (V0 = Classic):      01 00 freq[32]*u16 0:u32 analog freq:u16
-+ *                             bus flag                       (75 bytes)
-+ * part 2: 02 0 0 0 0 0C 0*11 0 timeout:u32 chCount failsafe[32]*i16
-+ *         chMode[32] FF*32 0                                 (152 bytes)
-+ * part 3: 03 + 168 byte receiver block (mostly zero)         (169 bytes)
++ *                             bus 1                          (75 bytes)
++ * part 2: 02 0 0 0 0 0C:u32 0*9 timeout:u32 chCount failsafe[32]*i16
++ *         chMode[32] FF*32 [0]                               (152 bytes)
++ * part 3: 03 + 168 byte receiver block                       (169 bytes)
 + */
-+// PHY constants FlySkyOS writes to receiver block offset 0x92..0x9c
-+static const uint8_t closedPhyConst[3][11] = {
++
++// PHY constants at receiver block offset 0x92..0x9c
++static const uint8_t phyConst[3][11] = {
 +  {0x03, 0x70, 0x04, 0x10, 0x00, 0x00, 0x30, 0x08, 0xc7, 0x00, 0x00},  // 18ch
 +  {0x01, 0x0c, 0x80, 0x00, 0x00, 0x40, 0x00, 0x00, 0x50, 0x18, 0x05},  // LoRa 12ch
 +  {0x03, 0x70, 0x04, 0x10, 0x00, 0x00, 0x30, 0x08, 0x45, 0x00, 0x00},  // 8ch
 +};
 +
-+// receiver block FlySkyOS sends for a new bind (Classic 18CH, two way),
-+// taken from a serial capture
-+static const uint8_t closedDefaultBlock[168] = {
++// receiver block for a new bind (Classic 18ch, two way)
++static const uint8_t defaultBlock[168] = {
 +  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -747,16 +769,180 @@ index 5f57b57dc..1a8e697a4 100644
 +  0x00, 0x0a, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +};
 +
-+uint8_t ProtoState::buildClosedConfig(uint8_t part, uint8_t* out)
++static const char* const stateText[] = {
++  "Not ready", "Not ready", "Binding", "Disconnected", "Connected", "Standby",
++};
++
++static bool isRequest(uint8_t frameType)
++{
++  return frameType == FRAME_TYPE::REQUEST_GET_DATA ||
++         frameType == FRAME_TYPE::REQUEST_SET_EXPECT_DATA ||
++         frameType == FRAME_TYPE::REQUEST_SET_EXPECT_ACK;
++}
++
++static bool hasData(uint8_t frameType)
++{
++  return frameType == FRAME_TYPE::RESPONSE_DATA ||
++         frameType == FRAME_TYPE::REQUEST_SET_EXPECT_DATA ||
++         frameType == FRAME_TYPE::REQUEST_SET_EXPECT_ACK ||
++         frameType == FRAME_TYPE::REQUEST_SET_NO_RESP;
++}
++
++static bool elapsed(tmr10ms_t since, tmr10ms_t duration)
++{
++  return (tmr10ms_t)(get_tmr10ms() - since) >= duration;
++}
++
++void Frm301::init(etx_module_state_t* mod_st, ModuleData* md)
++{
++  this->mod_st = mod_st;
++  this->md = md;
++  trsp.init(txBuffer, FRM301_ADDRESS);
++  respTrsp.init(respBuffer, FRM301_ADDRESS);
++
++  rxCount = 0;
++  req.pending = false;
++  frameIndex = 1;
++  awaiting = false;
++  retries = 0;
++
++  state = ST_NOT_READY;
++  lastReqTime = 0;
++  pollToggle = 0;
++  slotToggle = 0;
++  pollCount = 0;
++
++  cfgPush = 0;
++  cfgKind = 1;
++  lastPart = 0;
++  part2Repeats = 0;
++  part2NoEndByte = false;
++
++  bindStep = 0;
++  bindTime = 0;
++  postBind = 0;
++  postBindTime = 0;
++  pwrPhase = PWR_ON;
++  pwrTime = 0;
++  pwrReady = false;
++
++  linkUp = false;
++  rxCmdPending = false;
++  standbyQuery = false;
++
++  rxBlockValid = false;
++  rxBlockNew = false;
++  rxBlockSave = false;
++  optionsSave = false;
++  memclear(rxBlock, sizeof(rxBlock));
++  memclear(&cfg, sizeof(cfg));
++
++  applyConfigFromModel();
++  loadFromModel();
++}
++
++void Frm301::applyConfigFromModel() { configFromModel(&cfg, md); }
++
++void Frm301::getStatusString(char* buffer) const
++{
++  if (state == ST_HW_TEST)
++    strcpy(buffer, "HW test");
++  else
++    strcpy(buffer, state < DIM(stateText) ? stateText[state] : "Unknown");
++}
++
++void Frm301::putFrame(COMMAND command, FRAME_TYPE frameType, uint8_t* data,
++                      uint8_t dataLength)
++{
++  trsp.putFrame(command, frameType, data, dataLength, frameIndex++);
++  awaiting = isRequest(frameType);
++  retries = 0;
++}
++
++void Frm301::putChannels()
++{
++  uint8_t buffer[(AFHDS3_MAX_CHANNELS + 1) * 2];
++  uint8_t len = channelsPayload(md, md->afhds3.phyMode, buffer);
++  putFrame(COMMAND::CHANNELS_FAILSAFE_DATA, FRAME_TYPE::REQUEST_SET_NO_RESP,
++           buffer, len);
++}
++
++void Frm301::sendFrame()
++{
++#if !defined(SIMU)
++  auto drv = modulePortGetSerialDrv(mod_st->tx);
++  auto ctx = modulePortGetCtx(mod_st->tx);
++  drv->sendBuffer(ctx, txBuffer, trsp.getFrameSize());
++#endif
++}
++
++// the module sends its own requests at the moment (config phase)
++bool Frm301::modulePolling() const
++{
++  return lastReqTime && !elapsed(lastReqTime, FRM301_REQUEST_ACTIVE);
++}
++
++void Frm301::startPowerCycle()
++{
++  modulePortSetPower(EXTERNAL_MODULE, 0);
++  pwrPhase = PWR_OFF;
++  pwrReady = false;
++  pwrTime = get_tmr10ms();
++  linkUp = false;
++  cfgPush = 0;
++  lastPart = 0;
++  lastReqTime = 0;
++  req.pending = false;
++  awaiting = false;
++  state = ST_NOT_READY;
++}
++
++void Frm301::startConfigPush(uint8_t kind)
++{
++  cfgKind = kind;
++  cfgPush = 1;
++}
++
++// Config push like the FlySky firmware: 0x04 <kind> part 0..3, for a bind
++// (kind 1) followed by 0x05. Kind 2 hands over changed settings.
++bool Frm301::pushConfig()
++{
++  static uint8_t out[184];
++  if (cfgPush <= 4) {
++    uint8_t part = cfgPush - 1;
++    out[0] = cfgKind;
++    uint8_t n;
++    if (part == 0) {
++      out[1] = 0;
++      n = 2;
++    } else {
++      n = 1 + buildConfig(part, out + 1);
++    }
++    putFrame(COMMAND::MODULE_SET_CONFIG, FRAME_TYPE::REQUEST_SET_EXPECT_DATA,
++             out, n);
++  } else {
++    putFrame((COMMAND)0x05, FRAME_TYPE::REQUEST_SET_EXPECT_DATA);
++  }
++  cfgPush = (cfgPush >= 5 || (cfgKind == 2 && cfgPush >= 4)) ? 0 : cfgPush + 1;
++  return true;
++}
++
++uint8_t Frm301::buildConfig(uint8_t part, uint8_t* out)
 +{
 +  applyConfigFromModel();
-+  uint8_t phy = moduleData->afhds3.phyMode;
++  uint8_t phy = md->afhds3.phyMode;
 +  bool v1 = phy >= ROUTINE_FLCR1_18CH;
-+  uint8_t chCount = _phyMode_channels[phy];
++  uint8_t chCount = phyModeChannels(phy);
 +  uint16_t n = 0;
 +  auto put8 = [&](uint8_t v) { out[n++] = v; };
-+  auto put16 = [&](uint16_t v) { out[n++] = v & 0xFF; out[n++] = v >> 8; };
-+  auto put32 = [&](uint32_t v) { put16(v & 0xFFFF); put16(v >> 16); };
++  auto put16 = [&](uint16_t v) {
++    out[n++] = v & 0xFF;
++    out[n++] = v >> 8;
++  };
++  auto put32 = [&](uint32_t v) {
++    put16(v & 0xFFFF);
++    put16(v >> 16);
++  };
 +
 +  if (part == 1) {
 +    put8(1);
@@ -783,9 +969,9 @@ index 5f57b57dc..1a8e697a4 100644
 +    put8(chCount);
 +    int16_t fs[32];
 +    for (uint8_t i = 0; i < 32; i++) fs[i] = FAILSAFE_NOPULSES_VALUE;
-+    setFailSafe(fs, chCount);
-+    if (moduleData->failsafeMode == FAILSAFE_NOT_SET ||
-+        moduleData->failsafeMode == FAILSAFE_NOPULSES) {
++    failsafeFromModel(md, fs, chCount);
++    if (md->failsafeMode == FAILSAFE_NOT_SET ||
++        md->failsafeMode == FAILSAFE_NOPULSES) {
 +      for (uint8_t i = 0; i < 32; i++) fs[i] = FAILSAFE_NOPULSES_VALUE;
 +    }
 +    int16_t last = fs[0];
@@ -796,45 +982,358 @@ index 5f57b57dc..1a8e697a4 100644
 +    }
 +    for (uint8_t i = 0; i < 32; i++) put8(0x1C);  // channel modes
 +    for (uint8_t i = 0; i < 32; i++) put8(0xFF);
-+    // end byte: sent by FlySkyOS and expected by current FRM301 firmware,
-+    // older firmware only accepts part 2 without it
-+    if (!p2NoEndByte) put8(0);
++    // end byte: expected by current FRM301 firmware, older firmware only
++    // accepts part 2 without it (see part2NoEndByte)
++    if (!part2NoEndByte) put8(0);
 +  } else if (part == 3) {
 +    put8(3);
 +    uint8_t* blk = out + n;
-+    memcpy(blk, closedDefaultBlock, 168);
-+    n += 168;
-+    if (rxBlockValid && !bindStep) {
-+      // receiver block the module sent after binding (cmd 0x05). FlySkyOS
-+      // overwrites the fields below in the stored block before sending.
-+      for (uint8_t i = 0; i < 168; i++) blk[i] = rxBlock[i];
-+    }
-+    // 3 = two way (telemetry), 0 = one way
-+    blk[0x44] = moduleData->afhds3.telemetry ? 3 : 0;
-+    uint16_t t = 500 - 230;  // failsafe time as stored by FlySkyOS (300 ms -> 0x46)
++    memcpy(blk, defaultBlock, sizeof(defaultBlock));
++    // receiver block the module sent after binding
++    if (rxBlockValid && !bindStep) memcpy(blk, rxBlock, sizeof(rxBlock));
++    n += sizeof(defaultBlock);
++    // fields set from the model
++    blk[0x44] = md->afhds3.telemetry ? 3 : 0;  // 3 = two way, 0 = one way
++    uint16_t t = 500 - 230;  // failsafe time
 +    blk[0x34] = t & 0xFF;
 +    blk[0x35] = t >> 8;
 +    blk[0x36] = 0xFF;  // no RSSI channel
-+    uint16_t pwr = AFHDS3_POWER[moduleData->afhds3.rfPower % 7];
++    uint16_t pwr = rfPowerValue(md->afhds3.rfPower);
 +    blk[0x8b] = pwr & 0xFF;
 +    blk[0x8c] = pwr >> 8;
 +    if (v1) {
-+      const uint8_t* c = closedPhyConst[phy == ROUTINE_LORA_12CH  ? 1
-+                                        : phy == ROUTINE_FLCR6_8CH ? 2
-+                                                                   : 0];
++      const uint8_t* c = phyConst[phy == ROUTINE_LORA_12CH  ? 1
++                                  : phy == ROUTINE_FLCR6_8CH ? 2
++                                                             : 0];
 +      for (uint8_t i = 0; i < 11; i++) blk[0x92 + i] = c[i];
 +    }
 +  }
 +  return n;
 +}
 +
-+// The receiver block (bind result incl. receiver ID) and the module options
-+// are stored in the model as user data (hex strings). The FRM303 keeps both
-+// inside the module; the FRM301 does not, so the radio hands them over on
-+// every start, like FlySkyOS does.
-+#define FRM301_UD_RXBLOCK "FRM301|rxBlock"
-+#define FRM301_UD_OPTIONS "FRM301|options"
-+#define FRM301_CFG_LEN (sizeof(sDATA_ConfigV1) + 1)  // config + ExternalBusType
++// Answers the pending request of the module. From the receive path the
++// answer goes out at once (the module only waits a short time), like the
++// FRM303 driver does with ACKs; otherwise in the next period.
++bool Frm301::answerRequest(bool fromRxPath)
++{
++  if (!req.pending) return false;
++
++  if (fromRxPath) {
++#if !defined(SIMU)
++    auto drv = modulePortGetSerialDrv(mod_st->tx);
++    auto ctx = modulePortGetCtx(mod_st->tx);
++    if (drv->txCompleted && !drv->txCompleted(ctx))
++      return false;  // port busy: answered in the next period
++#endif
++  }
++
++  static uint8_t resp[180];
++  uint8_t len = 0;
++  bool answer = true;
++  FRAME_TYPE type = FRAME_TYPE::RESPONSE_DATA;
++
++  if (req.frameType == FRAME_TYPE::REQUEST_SET_EXPECT_ACK) {
++    type = FRAME_TYPE::RESPONSE_ACK;  // e.g. receiver block 0x05
++  } else if (req.frameType == FRAME_TYPE::REQUEST_SET_EXPECT_DATA) {
++    len = 0;  // empty RESPONSE_DATA
++  } else if (req.command == COMMAND::MODULE_READY) {
++    resp[0] = 0x02;  // radio ready, RF on
++    len = 1;
++  } else if (req.command == COMMAND::MODULE_SET_CONFIG) {
++    uint8_t part = req.len ? req.data[0] : 1;
++    if (part != lastPart) {
++      lastPart = part;
++      part2Repeats = 0;
++    } else if (part == 2 && ++part2Repeats >= 3) {
++      // part 2 not accepted (asked 3 times): try the other layout
++      part2Repeats = 0;
++      part2NoEndByte = !part2NoEndByte;
++    }
++    len = buildConfig(part, resp);
++    answer = len > 0;
++  } else {
++    answer = false;  // unknown request (e.g. firmware update)
++  }
++
++  req.pending = false;
++  if (!answer) return false;
++
++  respTrsp.putFrame((COMMAND)req.command, type, resp, len, req.frameNumber);
++#if !defined(SIMU)
++  auto drv = modulePortGetSerialDrv(mod_st->tx);
++  auto ctx = modulePortGetCtx(mod_st->tx);
++  drv->sendBuffer(ctx, respBuffer, respTrsp.getFrameSize());
++#endif
++  return true;
++}
++
++void Frm301::processData(uint8_t byte)
++{
++  if (trsp.processTelemetryData(byte, rxBuffer, rxCount, sizeof(rxBuffer))) {
++    parseFrame(rxBuffer, rxCount);
++    rxCount = 0;
++  }
++}
++
++void Frm301::parseFrame(uint8_t* frame, uint8_t len)
++{
++  if (len < 7) return;
++  auto f = reinterpret_cast<AfhdsFrame*>(frame);
++  uint8_t* value = &f->value;
++
++  if (isRequest(f->frameType)) {
++    lastReqTime = get_tmr10ms();
++    if (!req.pending) {
++      req.command = f->command;
++      req.frameNumber = f->frameNumber;
++      req.frameType = f->frameType;
++      uint8_t n = len - 7;  // start, address, number, type, command, crc, end
++      req.len = n < sizeof(req.data) ? n : sizeof(req.data);
++      memcpy(req.data, value, req.len);
++      req.pending = true;
++    }
++  } else if (f->frameType == FRAME_TYPE::RESPONSE_DATA ||
++             f->frameType == FRAME_TYPE::RESPONSE_ACK) {
++    awaiting = false;
++  }
++
++  if (f->command == 0x05 && f->frameType != FRAME_TYPE::RESPONSE_DATA &&
++      f->frameType != FRAME_TYPE::RESPONSE_ACK && len >= 8 + 168) {
++    // receiver block sent by the module after binding: 03 + 168 bytes,
++    // receiver ID at block offset 0x40. One way has no receiver answer,
++    // the block (ID 0) is still the bind result.
++    const uint8_t* blk = value + 1;
++    uint32_t rxId = (uint32_t)blk[0x40] | ((uint32_t)blk[0x41] << 8) |
++                    ((uint32_t)blk[0x42] << 16) | ((uint32_t)blk[0x43] << 24);
++    if (!md->afhds3.telemetry || (rxId != 0 && rxId != 0xFFFFFFFF)) {
++      memcpy(rxBlock, blk, sizeof(rxBlock));
++      rxBlockValid = true;
++      rxBlockSave = true;
++      if (bindStep) rxBlockNew = true;
++    }
++  }
++
++  if (isRequest(f->frameType)) {
++    answerRequest(true);
++    if (f->frameType == FRAME_TYPE::REQUEST_GET_DATA) return;
++  }
++
++  if (!hasData(f->frameType)) return;
++
++  switch (f->command) {
++    case COMMAND::MODULE_READY:
++      setState(*value == 0x02 ? ST_READY : ST_NOT_READY);
++      break;
++    case COMMAND::MODULE_STATE:
++      setState(*value);
++      break;
++    case COMMAND::MODULE_MODE:
++    case COMMAND::MODULE_SET_CONFIG:
++      if (f->frameType == FRAME_TYPE::RESPONSE_DATA && *value != 0x02)
++        setState(ST_NOT_READY);
++      break;
++    case COMMAND::TELEMETRY_DATA:
++      if (*value == 0x22) parseTelemetryData(value + 1, frame + len);
++      break;
++    default:
++      break;
++  }
++}
++
++void Frm301::setState(uint8_t newState)
++{
++  if (newState == state) return;
++  state = newState;
++  linkUp = (state >= ST_BINDING && state <= ST_STANDBY);
++  if (state == ST_NOT_READY) awaiting = false;
++
++  // reactions of the FlySky firmware to the state of the module
++  switch (state) {
++    case ST_CONFIG:
++      startConfigPush(1);
++      break;
++    case ST_CONNECTED:
++      rxCmdPending = true;  // RX command 0x7030, answered with 0x0D
++      setIbusType(cfg.v1.NewPortTypes);
++      break;
++    case ST_STANDBY:
++      standbyQuery = true;  // the FlySky firmware asks 0x10 in standby
++      break;
++    default:
++      break;
++  }
++
++  cfg.others.isConnected = (state == ST_CONNECTED);
++  cfg.others.lastUpdated = get_tmr10ms();
++}
++
++bool Frm301::handleBind()
++{
++  if (state == ST_BINDING) return false;
++  applyConfigFromModel();
++
++  if (bindStep == 0) {
++    // restart the module first: it starts binding reliably only right
++    // after power-on
++    rxBlockNew = false;
++    postBind = 0;
++    bindStep = 1;
++    startPowerCycle();
++    return false;
++  }
++
++  if (pwrPhase == PWR_BOOTING) {
++    // the module fetches its config (part 1..3) and reports state 3 or 5
++    bool up = (lastPart == 3 && cfgPush == 0 &&
++               (state == ST_SEARCHING || state == ST_STANDBY));
++    if (up && !pwrReady) {
++      pwrReady = true;
++      pwrTime = get_tmr10ms();
++    } else if ((pwrReady && elapsed(pwrTime, FRM301_BOOT_DELAY)) ||
++               (!pwrReady && elapsed(pwrTime, FRM301_BOOT_TIMEOUT))) {
++      pwrPhase = PWR_ON;
++      bindTime = get_tmr10ms() - FRM301_BIND_REPEAT;  // push now
++    }
++  }
++
++  // push the whole config as kind 1 followed by 0x05: the module binds
++  // (state 2). Repeated until it reports binding or connected.
++  if (pwrPhase == PWR_ON && state != ST_CONNECTED && cfgPush == 0 &&
++      elapsed(bindTime, FRM301_BIND_REPEAT)) {
++    bindTime = get_tmr10ms();
++    startConfigPush(1);
++    return pushConfig();
++  }
++  return false;
++}
++
++// module options changed in the options page (bus type, PWM ...) or RF
++// power: store them in the model and hand them to the module (kind 2)
++bool Frm301::handleOptions()
++{
++  if (!cfg.others.dirtyFlag) return false;
++  cfg.others.dirtyFlag = 0;
++  optionsSave = true;
++  if (!cfgPush && !bindStep &&
++      (state == ST_SEARCHING || state == ST_CONNECTED || state == ST_STANDBY)) {
++    startConfigPush(2);
++    return pushConfig();
++  }
++  return false;
++}
++
++bool Frm301::setupFrame()
++{
++  // a request of the module that could not be answered at once
++  if (req.pending) {
++    if (answerRequest(false)) return false;  // sent in this period
++  }
++
++  // while the module sends its own requests, only every second period is
++  // used for own frames so that the module's requests get through
++  if (modulePolling() && (slotToggle ^= 1)) return false;
++
++  if (cfgPush && !awaiting) return pushConfig();
++
++  // module restart (bind): off for 300 ms, then on again
++  if (pwrPhase == PWR_OFF) {
++    if (!elapsed(pwrTime, FRM301_POWER_OFF_TIME)) return false;
++    modulePortSetPower(EXTERNAL_MODULE, 1);
++    pwrPhase = PWR_BOOTING;
++    pwrTime = get_tmr10ms();
++    state = ST_NOT_READY;
++    return false;
++  }
++
++  if (awaiting) {
++    if (retries++ < FRM301_MAX_RETRIES) return true;  // repeat own request
++    awaiting = false;
++    // the module may just be busy with its own requests
++    if (!lastReqTime || elapsed(lastReqTime, 50)) setState(ST_NOT_READY);
++  }
++
++  if (state == ST_NOT_READY) {
++    // the FlySky firmware starts with "module state" instead of "ready"
++    putFrame((pollToggle ^= 1) ? COMMAND::MODULE_STATE : COMMAND::MODULE_READY,
++             FRAME_TYPE::REQUEST_GET_DATA);
++    return true;
++  }
++
++  if (standbyQuery) {
++    standbyQuery = false;
++    putFrame((COMMAND)0x10, FRAME_TYPE::REQUEST_GET_DATA);
++    return true;
++  }
++
++  if (rxCmdPending && state == ST_CONNECTED && !cfgPush) {
++    rxCmdPending = false;
++    uint8_t d[4] = {0x30, 0x70, 0x01, 0x01};  // RX command 0x7030 = 1
++    putFrame(COMMAND::SEND_COMMAND, FRAME_TYPE::REQUEST_SET_EXPECT_DATA, d, 4);
++    return true;
++  }
++
++  auto moduleMode = getModuleMode(EXTERNAL_MODULE);
++  if (moduleMode == ::ModuleSettingsMode::MODULE_MODE_BIND && bindStep &&
++      (state == ST_CONNECTED || (rxBlockNew && state != ST_BINDING))) {
++    // receiver bound: leave bind mode
++    setModuleMode(EXTERNAL_MODULE, ::ModuleSettingsMode::MODULE_MODE_NORMAL);
++    moduleMode = ::ModuleSettingsMode::MODULE_MODE_NORMAL;
++  }
++
++  if (moduleMode == ::ModuleSettingsMode::MODULE_MODE_BIND) {
++    if (handleBind()) return true;
++    if (pwrPhase == PWR_OFF) return false;
++  } else if (moduleMode == ::ModuleSettingsMode::MODULE_MODE_NORMAL) {
++    uint8_t mode = FRM301_MODE_RUN;
++    if (bindStep) {
++      // bind ended
++      bindStep = 0;
++      if (pwrPhase == PWR_BOOTING) pwrPhase = PWR_ON;
++      if (!rxBlockNew) {
++        putFrame(COMMAND::MODULE_MODE, FRAME_TYPE::REQUEST_SET_EXPECT_DATA,
++                 &mode, 1);
++        return true;
++      }
++      postBind = 1;
++    }
++    if (postBind == 1) {
++      // bound: give the module the new receiver block (kind 2), then wait
++      // up to 5 s for the receiver, otherwise switch to run once
++      postBind = 2;
++      postBindTime = get_tmr10ms();
++      startConfigPush(2);
++      return pushConfig();
++    } else if (postBind == 2 && !cfgPush) {
++      if (state == ST_CONNECTED) {
++        postBind = 0;
++      } else if (elapsed(postBindTime, FRM301_POST_BIND_TIMEOUT)) {
++        postBind = 0;
++        putFrame(COMMAND::MODULE_MODE, FRAME_TYPE::REQUEST_SET_EXPECT_DATA,
++                 &mode, 1);
++        return true;
++      }
++    }
++
++    if (state == ST_READY || state == ST_BINDING) {
++      putFrame(COMMAND::MODULE_MODE, FRAME_TYPE::REQUEST_SET_EXPECT_DATA,
++               &mode, 1);
++      return true;
++    }
++  }
++
++  if (handleOptions()) return true;
++
++  // channel data in every period as soon as the module is up; while
++  // binding or searching the receiver the state is polled every 250 ms
++  if (state == ST_CONNECTED ||
++      (linkUp && pwrPhase == PWR_ON && ++pollCount < FRM301_STATE_POLL)) {
++    putChannels();
++  } else {
++    pollCount = 0;
++    putFrame(COMMAND::MODULE_STATE, FRAME_TYPE::REQUEST_GET_DATA);
++  }
++  return true;
++}
 +
 +static void hexEncode(char* dst, const uint8_t* src, size_t n)
 +{
@@ -868,451 +1367,232 @@ index 5f57b57dc..1a8e697a4 100644
 +  return true;
 +}
 +
-+void ProtoState::loadRxBlock()
++void Frm301::loadFromModel()
 +{
-+  if (module_index != EXTERNAL_MODULE) return;
 +  uint8_t tmp[sizeof(rxBlock)];
 +  if (hexDecode(tmp, sizeof(tmp), FRM301_UD_RXBLOCK)) {
 +    memcpy(rxBlock, tmp, sizeof(rxBlock));
 +    rxBlockValid = true;
 +  }
-+  // module options (bus type, PWM ...): only if they match the PHY version
++  // options: only if they match the PHY version
 +  uint8_t c[FRM301_CFG_LEN];
 +  if (hexDecode(c, sizeof(c), FRM301_UD_OPTIONS)) {
-+    bool v1 = moduleData->afhds3.phyMode >= ROUTINE_FLCR1_18CH;
-+    if (c[0] == (v1 ? 1 : 0)) memcpy(cfg.buffer, c, FRM301_CFG_LEN);
++    bool v1 = md->afhds3.phyMode >= ROUTINE_FLCR1_18CH;
++    if (c[0] == (v1 ? 1 : 0)) memcpy(&cfg, c, FRM301_CFG_LEN);
 +  }
 +}
 +
-+void ProtoState::saveRxBlock()
++void Frm301::storeInModel()
 +{
-+  if (module_index != EXTERNAL_MODULE) return;
-+  char hex[2 * sizeof(rxBlock) + 1];
-+  hexEncode(hex, rxBlock, sizeof(rxBlock));
-+  g_model.setUserData(FRM301_UD_RXBLOCK, hex);
-+}
-+
-+void ProtoState::saveClosedOptions()
-+{
-+  if (module_index != EXTERNAL_MODULE) return;
-+  char hex[2 * FRM301_CFG_LEN + 1];
-+  hexEncode(hex, cfg.buffer, FRM301_CFG_LEN);
-+  g_model.setUserData(FRM301_UD_OPTIONS, hex);
-+}
-+
-+bool ProtoState::handleModuleRequest(bool immediate)
-+{
-+  auto& req = trsp.modReq;
-+  if (!req.valid) return false;
-+  lastReqTime = get_tmr10ms();
-+
-+  // the module is talking to us: keep (or learn) its address, stop searching
-+  addrConfirmed = true;
-+  noReplyCount = 0;
-+  if (module_index == EXTERNAL_MODULE && !selectedDev() &&
-+      (req.address >> 4) == DeviceAddress::TRANSMITTER) {
-+    uint8_t src = req.address & 0x0F;
-+    if (src && src != DeviceAddress::TRANSMITTER && src != getDevAddress())
-+      setDevAddress(src);
++  if (rxBlockSave) {
++    rxBlockSave = false;
++    static char hex[2 * sizeof(rxBlock) + 1];
++    hexEncode(hex, rxBlock, sizeof(rxBlock));
++    g_model.setUserData(FRM301_UD_RXBLOCK, hex);
 +  }
-+
-+  static uint8_t resp[180];
-+  uint8_t len = 0;
-+  bool answer = true;
-+  FRAME_TYPE rtype = FRAME_TYPE::RESPONSE_DATA;
-+
-+  if (req.frameType == FRAME_TYPE::REQUEST_SET_EXPECT_ACK) {
-+    rtype = FRAME_TYPE::RESPONSE_ACK;  // e.g. receiver block 0x05: plain ACK
-+    len = 0;
-+  } else if (req.frameType == FRAME_TYPE::REQUEST_SET_EXPECT_DATA) {
-+    len = 0;  // FlySkyOS answers with an empty RESPONSE_DATA
-+  } else if (req.command == COMMAND::MODULE_READY) {
-+    resp[0] = 0x02;  // radio ready, RF on
-+    len = 1;
-+  } else if (req.command == COMMAND::MODULE_SET_CONFIG) {
-+    uint8_t part = req.len ? req.data[0] : 1;
-+    if (part != lastPart) {
-+      lastPart = part;
-+      p2rep = 0;
-+    } else if (part == 2 && ++p2rep >= 3) {
-+      // part 2 not accepted (asked 3x) - try the other layout
-+      p2rep = 0;
-+      p2NoEndByte = !p2NoEndByte;
-+    }
-+    len = buildClosedConfig(part, resp);
-+    answer = len > 0;
-+  } else {
-+    answer = false;  // unknown request (e.g. firmware update)
-+  }
-+
-+  if (answer) {
-+    if (immediate) {
-+      static uint8_t respFrame[MODULE_BUFFER_SIZE] __DMA;
-+      trsp.sendResponseNow(respFrame, req.command, req.frameNumber, resp, len,
-+                           rtype);
-+    } else {
-+      trsp.putResponse(req.command, req.frameNumber, resp, len, rtype);
-+    }
-+  }
-+  req.valid = false;
-+  return answer;
-+}
-+
-+// model setting (afhds3.reserved): 0 = auto, 1 = FRM303, 2 = FRM301
-+uint8_t ProtoState::selectedDev() const
-+{
-+  switch (moduleData->afhds3.reserved) {
-+    case 1: return DeviceAddress::FRM303;
-+    case 2: return DeviceAddress::FRM301;
-+    default: return 0;
++  if (optionsSave) {
++    optionsSave = false;
++    static char hex[2 * FRM301_CFG_LEN + 1];
++    hexEncode(hex, (const uint8_t*)&cfg, FRM301_CFG_LEN);
++    g_model.setUserData(FRM301_UD_OPTIONS, hex);
 +  }
 +}
 +
-+void ProtoState::setDevAddress(uint8_t dev)
++}  // namespace afhds3
+diff --git a/radio/src/pulses/afhds3_frm301.h b/radio/src/pulses/afhds3_frm301.h
+new file mode 100644
+index 000000000..e22dcac95
+--- /dev/null
++++ b/radio/src/pulses/afhds3_frm301.h
+@@ -0,0 +1,176 @@
++/*
++ * Copyright (C) EdgeTX
++ *
++ * Based on code named
++ *   opentx - https://github.com/opentx/opentx
++ *   th9x - http://code.google.com/p/th9x
++ *   er9x - http://code.google.com/p/er9x
++ *   gruvin9x - http://code.google.com/p/gruvin9x
++ *
++ * License GPLv2: http://www.gnu.org/licenses/gpl-2.0.html
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ */
++
++#pragma once
++
++#include "afhds3.h"
++#include "afhds3_transport.h"
++#include "afhds3_config.h"
++#include "hal/module_driver.h"
++
++struct ModuleData;
++
++#define FAILSAFE_HOLD_VALUE         0x8000
++#define FAILSAFE_NOPULSES_VALUE     0x8001
++
++namespace afhds3
 +{
-+  trsp.setAddress(dev << 4 | DeviceAddress::TRANSMITTER);
-+  // FRM301: FlySkyOS (closed) protocol, the module also sends requests
-+  trsp.closedMode = (dev != DeviceAddress::FRM303);
-+  // FlySkyOS sends a frame every 2.5 ms to the FRM301, the FRM303 uses 5 ms
-+  if (module_index == EXTERNAL_MODULE)
-+    mixerSchedulerSetPeriod(module_index, trsp.closedMode
-+                                              ? 2500
-+                                              : AFHDS3_UART_COMMAND_TIMEOUT * 1000);
-+}
 +
-+void ProtoState::handleNoReply()
++// Helpers shared by the FRM303/IRM301 driver (afhds3.cpp) and the FRM301
++// driver (afhds3_frm301.cpp)
++uint8_t phyModeChannels(uint8_t phyMode);
++uint16_t rfPowerValue(uint8_t level);
++int16_t channelToAfhds3(int channelValue);
++uint8_t failsafeFromModel(const ModuleData* md, int16_t* target,
++                          uint8_t rfchannelsCount = AFHDS3_MAX_CHANNELS);
++void resetConfig(Config_u* cfg, uint8_t version);
++void configFromModel(Config_u* cfg, const ModuleData* md);
++// payload of a CHANNELS_FAILSAFE_DATA frame, returns its length
++uint8_t channelsPayload(const ModuleData* md, uint8_t phyMode, uint8_t* out);
++// iBUS sensors of a TELEMETRY_DATA frame (data after the 0x22 marker)
++void parseTelemetryData(uint8_t* telemetry, const uint8_t* end);
++
++/*
++ * FlySky FRM301 external module.
++ *
++ * The FRM301 uses the same port as the FRM303, but speaks the AFHDS3
++ * variant of the FlySky firmware (device address 2):
++ * - the module sends requests to the radio as well: "host ready?", its
++ *   configuration (3 parts) and, after binding, the receiver block
++ * - MODULE_MODE values differ (2 = run)
++ * - it keeps no bindings itself: the receiver block (incl. receiver ID)
++ *   is stored in the model and handed to the module on every start
++ * - frames every 2.5 ms, frame numbers are never reset (the module ignores
++ *   a request with the number of the previous one as a repetition)
++ *
++ * The module is detected automatically by the AFHDS3 driver (afhds3.cpp),
++ * which then hands the port over to this driver.
++ */
++class Frm301
 +{
-+  if (module_index != EXTERNAL_MODULE) return;
-+  // module is restarting / binding (it is silent for a while then): keep
-+  // its address
-+  if (pwrPhase || bindStep || postBind) return;
-+  if (trsp.closedMode && lastReqTime &&
-+      (tmr10ms_t)(get_tmr10ms() - lastReqTime) < 3000)
-+    return;  // FRM301 talked to us in the last 30 s
++ public:
++  void init(etx_module_state_t* mod_st, ModuleData* md);
 +
-+  if (addrConfirmed) {
-+    // module answered before: give it one more round with the same address
-+    // (e.g. short disturbance), then start searching again
-+    addrConfirmed = false;
-+    noReplyCount = 0;
-+    return;
-+  }
++  // Prepares the frame for this period. Returns false if nothing is to be
++  // sent (module switched off for a restart, or the period is left to the
++  // module while it sends its own requests).
++  bool setupFrame();
++  void sendFrame();
 +
-+  if (selectedDev()) return;  // fixed module type
++  void processData(uint8_t byte);
 +
-+  // a few rounds per address (module may still be booting), then switch
-+  if (++noReplyCount < 3) return;
-+  noReplyCount = 0;
++  void getStatusString(char* buffer) const;
++  Config_u* getConfig() { return &cfg; }
++  void applyConfigFromModel();
 +
-+  static const uint8_t autoList[] = {DeviceAddress::FRM303,
-+                                     DeviceAddress::FRM301,
-+                                     DeviceAddress::IRM301};
-+  autoIdx = (autoIdx + 1) % sizeof(autoList);
-+  setDevAddress(autoList[autoIdx]);
-+}
-+#endif
++  // to be called from the UI task: store receiver block / options in the
++  // model (allocates memory)
++  void storeInModel();
 +
- void ProtoState::parseData(uint8_t* rxBuffer, uint8_t rxBufferCount)
- {
-   AfhdsFrame* responseFrame = reinterpret_cast<AfhdsFrame*>(rxBuffer);
-+#if defined(AFHDS3_FRM301_EXT)
-+  if (trsp.closedMode && responseFrame->command == 0x05) {
-+    // the module sends its receiver block after binding as a request;
-+    // FlySkyOS stores it in the model and returns it as config part 3.
-+    // The response to our own 0x05 is not the receiver block.
-+    if (responseFrame->frameType != FRAME_TYPE::RESPONSE_DATA &&
-+        responseFrame->frameType != FRAME_TYPE::RESPONSE_ACK &&
-+        rxBufferCount >= 7 + 168) {
-+      // receiver ID at block offset 0x40 = data offset 0x41
-+      const uint8_t* idp = rxBuffer + 5 + 1 + 0x40;
-+      uint32_t rxId = (uint32_t)idp[0] | ((uint32_t)idp[1] << 8) |
-+                 ((uint32_t)idp[2] << 16) | ((uint32_t)idp[3] << 24);
-+      // one way has no receiver answer, so the block comes with ID 0 and
-+      // is still the bind result. Two way: only with a receiver ID.
-+      bool oneWay = !moduleData->afhds3.telemetry;
-+      if (oneWay || (rxId != 0 && rxId != 0xFFFFFFFF)) {
-+        for (uint8_t i = 0; i < 167; i++) rxBlock[i] = rxBuffer[5 + 1 + i];
-+        rxBlockValid = true;
-+        rxBlockSave = true;
-+        if (bindStep) rxBlockNew = true;
-+      }
-+    }
-+  }
-+  addrConfirmed = true;
-+  noReplyCount = 0;
-+  if (module_index == EXTERNAL_MODULE) {
-+    // address byte from the module: high nibble = destination (TRANSMITTER),
-+    // low nibble = source = the module's own address -> talk to that one
-+    uint8_t src = rxBuffer[1] & 0x0F;
-+    uint8_t dst = rxBuffer[1] >> 4;
-+    if (dst == DeviceAddress::TRANSMITTER && src != getDevAddress() &&
-+        src != DeviceAddress::TRANSMITTER && src != 0 && !selectedDev()) {
-+      setDevAddress(src);
-+    }
-+  }
-+#endif
-   if (containsData((enum FRAME_TYPE) responseFrame->frameType)) {
-     switch (responseFrame->command) {
-       case COMMAND::MODULE_READY:
-@@ -1230,6 +1995,14 @@ uint8_t ProtoState::setFailSafe(int16_t* target, uint8_t rfchannelsCount )
-   return (uint8_t) (AFHDS3_MAX_CHANNELS);
- }
- 
-+#if defined(AFHDS3_FRM301_EXT)
-+bool isFRM301(uint8_t module)
-+{
-+  return module == EXTERNAL_MODULE && protoState[module].isFRM301();
-+}
++ private:
++  enum State : uint8_t {
++    ST_NOT_READY = 0x00,  // virtual
++    ST_CONFIG = 0x01,     // module asks for its configuration
++    ST_BINDING = 0x02,
++    ST_SEARCHING = 0x03,  // receiver not connected
++    ST_CONNECTED = 0x04,
++    ST_STANDBY = 0x05,
++    ST_READY = 0x0b,      // virtual: answered "module ready"
++    ST_HW_TEST = 0xff,
++  };
 +
-+#endif
++  enum PowerPhase : uint8_t {
++    PWR_ON = 0,
++    PWR_OFF,      // module switched off for a restart
++    PWR_BOOTING,  // switched on again, waiting for the module
++  };
 +
- Config_u* getConfig(uint8_t module)
- {
-   auto p_state = &protoState[module];
-@@ -1287,6 +2060,10 @@ static void* initModule(uint8_t module)
-   p_state->init(module, pulsesGetModuleBuffer(module), mod_st, fAddr);
-   mod_st->user_data = (void*)p_state;
- 
-+#if defined(AFHDS3_FRM301_EXT)
-+  // FRM301 (closed protocol) runs with 2.5 ms like FlySkyOS
-+  if (module == EXTERNAL_MODULE && p_state->isClosedMode()) period = 2500;
-+#endif
-   mixerSchedulerSetPeriod(module, period);
- 
-   return mod_st;
-diff --git a/radio/src/pulses/afhds3_config.h b/radio/src/pulses/afhds3_config.h
-index c8ddda25c..326e4c436 100644
---- a/radio/src/pulses/afhds3_config.h
-+++ b/radio/src/pulses/afhds3_config.h
-@@ -21,6 +21,8 @@
- 
- #pragma once
- 
-+#include <stddef.h>
-+
- #define AFHDS3_MAX_CHANNELS 18
- 
- namespace afhds3
-@@ -165,6 +167,9 @@ union Config_u
- };
- 
- Config_u* getConfig(uint8_t moduleIdx);
-+#if defined(AFHDS3_FRM301_EXT)
-+bool isFRM301(uint8_t moduleIdx);  // external module answered as FRM301
-+#endif
- void applyModelConfig(uint8_t moduleIdx);
- 
- };
-diff --git a/radio/src/pulses/afhds3_module.h b/radio/src/pulses/afhds3_module.h
-index 03fa9562a..8741f1d1b 100644
---- a/radio/src/pulses/afhds3_module.h
-+++ b/radio/src/pulses/afhds3_module.h
-@@ -24,7 +24,11 @@
- #include <stdint.h>
- #include "hal.h"
- 
-+#if defined(AFHDS3_FRM301_EXT)
-+#define AFHDS_MAX_PULSES 400  // FRM301 config responses up to 169 bytes payload
-+#else
- #define AFHDS_MAX_PULSES 128
-+#endif
- 
- // max number of transitions measured so far 290 + 10%
- // TODO: define as a function of MAX_PULSES
-diff --git a/radio/src/pulses/afhds3_transport.cpp b/radio/src/pulses/afhds3_transport.cpp
-index f451d62e1..89f5ae22d 100644
---- a/radio/src/pulses/afhds3_transport.cpp
-+++ b/radio/src/pulses/afhds3_transport.cpp
-@@ -219,6 +219,10 @@ void Transport::init(void* buffer, etx_module_state_t* mod_st, uint8_t fAddr)
- {
-   trsp.init(buffer, fAddr);
-   this->mod_st = mod_st;
-+#if defined(AFHDS3_FRM301_EXT)
-+  closedMode = false;
-+  modReq.valid = false;
-+#endif
- }
- 
- void Transport::clear()
-@@ -229,6 +233,11 @@ void Transport::clear()
-   // reset command layer
-   fifo.clearCommandFifo();
- 
-+#if defined(AFHDS3_FRM301_EXT)
-+  // FRM301: keep counting - the module takes a request with the same frame
-+  // number as the last one for a repetition and ignores it
-+  if (!closedMode)
-+#endif
-   frameIndex = 1;
-   repeatCount = 0;
- 
-@@ -271,6 +280,36 @@ void Transport::sendBuffer()
- #endif
- }
- 
-+#if defined(AFHDS3_FRM301_EXT)
-+bool Transport::txIdle()
-+{
-+#if !defined(SIMU)
-+  auto drv = modulePortGetSerialDrv(mod_st->tx);
-+  auto ctx = modulePortGetCtx(mod_st->tx);
-+  if (drv && drv->txCompleted) return drv->txCompleted(ctx);
-+#endif
-+  return true;
-+}
-+
-+void Transport::sendResponseNow(uint8_t* buf, uint8_t command,
-+                                uint8_t frameNumber, uint8_t* data,
-+                                uint8_t len, FRAME_TYPE type)
-+{
-+  uint8_t* saveBuf = trsp.trsp_buffer;
-+  uint8_t* savePtr = trsp.data_ptr;
-+  trsp.trsp_buffer = buf;
-+  trsp.putFrame((enum COMMAND)command, type, data, len, frameNumber);
-+  uint32_t size = trsp.getFrameSize();
-+  trsp.trsp_buffer = saveBuf;
-+  trsp.data_ptr = savePtr;
-+#if !defined(SIMU)
-+  auto drv = modulePortGetSerialDrv(mod_st->tx);
-+  auto ctx = modulePortGetCtx(mod_st->tx);
-+  drv->sendBuffer(ctx, buf, size);
-+#endif
-+}
-+#endif
-+
- bool Transport::processQueue()
- {
-   // check waiting commands
-@@ -321,6 +360,34 @@ bool Transport::handleReply(uint8_t* buffer, uint8_t len)
-   // TODO: check len...
- 
-   AfhdsFrame* responseFrame = reinterpret_cast<AfhdsFrame*>(buffer);
-+
-+#if defined(AFHDS3_FRM301_EXT)
-+  // FRM301 (closed protocol): the module also sends requests to the radio,
-+  // e.g. "host ready?" (0x01, GET) or its receiver block (0x05,
-+  // SET_EXPECT_ACK). They are answered with the same frame number like
-+  // FlySkyOS does, from a separate buffer so a pending own request is kept.
-+  if (closedMode && (responseFrame->frameType == FRAME_TYPE::REQUEST_GET_DATA ||
-+                     responseFrame->frameType ==
-+                         FRAME_TYPE::REQUEST_SET_EXPECT_DATA ||
-+                     responseFrame->frameType ==
-+                         FRAME_TYPE::REQUEST_SET_EXPECT_ACK)) {
-+    // remember the request, the protocol layer answers it in setupFrame()
-+    if (!modReq.valid) {
-+      modReq.address = buffer[1];
-+      modReq.command = responseFrame->command;
-+      modReq.frameNumber = responseFrame->frameNumber;
-+      modReq.frameType = responseFrame->frameType;
-+      uint8_t n = len > 7 ? len - 7 : 0;  // start, addr, num, type, cmd ... crc, end
-+      if (n > sizeof(modReq.data)) n = sizeof(modReq.data);
-+      for (uint8_t i = 0; i < n; i++) modReq.data[i] = buffer[5 + i];
-+      modReq.len = n;
-+      modReq.valid = true;
-+    }
-+    // GET: nothing for the protocol layer, SET: let it parse the data too
-+    return responseFrame->frameType == FRAME_TYPE::REQUEST_GET_DATA;
-+  }
-+#endif
-+
-   if (responseFrame->frameType == FRAME_TYPE::REQUEST_SET_EXPECT_ACK) {
- 
-     // check if such request is not queued
-diff --git a/radio/src/pulses/afhds3_transport.h b/radio/src/pulses/afhds3_transport.h
-index 91a909bda..a6127dda6 100644
---- a/radio/src/pulses/afhds3_transport.h
-+++ b/radio/src/pulses/afhds3_transport.h
-@@ -225,5 +225,40 @@ class Transport
- 
-   bool processTelemetryData(uint8_t byte, uint8_t* rxBuffer,
-                             uint8_t& rxBufferCount, uint8_t maxSize);
-+
-+#if defined(AFHDS3_FRM301_EXT)
-+  // FRM301: the device address byte of outgoing frames (dest << 4 | TRANSMITTER)
-+  uint8_t getAddress() const { return trsp.frameAddress; }
-+  void setAddress(uint8_t fAddr) { trsp.frameAddress = fAddr; }
-+  // closed (FlySkyOS) handshake: answer requests coming from the module
-+  bool closedMode;
-+
-+  // request received from the module, answered in the next setupFrame()
-+  struct ModuleRequest {
-+    volatile bool valid;
-+    uint8_t address;
++  // request received from the module
++  struct Request {
++    bool pending;
 +    uint8_t command;
 +    uint8_t frameNumber;
 +    uint8_t frameType;
 +    uint8_t len;
 +    uint8_t data[8];
-+  } modReq;
++  };
 +
-+  // true if the serial port finished sending (or cannot tell)
-+  bool txIdle();
-+  bool isAwaiting() const { return operationState == State::AWAITING_RESPONSE; }
-+  // build a response into a separate buffer and send it right away
-+  void sendResponseNow(uint8_t* buf, uint8_t command, uint8_t frameNumber,
-+                       uint8_t* data, uint8_t len,
-+                       FRAME_TYPE type = FRAME_TYPE::RESPONSE_DATA);
++  void putFrame(COMMAND command, FRAME_TYPE frameType, uint8_t* data = nullptr,
++                uint8_t dataLength = 0);
++  void putChannels();
++  void parseFrame(uint8_t* frame, uint8_t len);
++  void setState(uint8_t newState);
++  bool answerRequest(bool fromRxPath);
++  bool modulePolling() const;
++  void startPowerCycle();
++  void startConfigPush(uint8_t kind);
++  bool pushConfig();
++  bool handleBind();
++  bool handleOptions();
++  uint8_t buildConfig(uint8_t part, uint8_t* out);
++  void loadFromModel();
 +
-+  // response to a module request (does not touch the own request state)
-+  void putResponse(uint8_t command, uint8_t frameNumber, uint8_t* data,
-+                   uint8_t len, FRAME_TYPE type = FRAME_TYPE::RESPONSE_DATA)
-+  {
-+    trsp.putFrame((enum COMMAND)command, type, data, len, frameNumber);
-+  }
-+#endif
- };
++  FrameTransport trsp;
++  etx_module_state_t* mod_st;
++  ModuleData* md;
++  Config_u cfg;
 +
- };  // namespace afhds3
-diff --git a/radio/src/pulses/pulses.h b/radio/src/pulses/pulses.h
-index bfef95e4f..d15152b70 100644
---- a/radio/src/pulses/pulses.h
-+++ b/radio/src/pulses/pulses.h
-@@ -147,6 +147,9 @@ extern TrainerPulsesData trainerPulsesData;
- 
- #if !defined(AFHDS3)
-   #define MODULE_BUFFER_SIZE 64
-+#elif defined(AFHDS3_FRM301_EXT)
-+  // FRM301 config responses (closed protocol) are up to ~180 bytes
-+  #define MODULE_BUFFER_SIZE 400
- #else
-   #define MODULE_BUFFER_SIZE 128
- #endif
-diff --git a/radio/src/targets/pl18/CMakeLists.txt b/radio/src/targets/pl18/CMakeLists.txt
-index afa46e85a..1e311c995 100644
---- a/radio/src/targets/pl18/CMakeLists.txt
-+++ b/radio/src/targets/pl18/CMakeLists.txt
-@@ -97,6 +97,15 @@ elseif(PCBREV STREQUAL PL18EV)
-   set(LED_STRIP ON)
-   set(AFHDS3 ON)
-   set(KEY_DRIVER key_driver.cpp)
++  uint8_t rxBuffer[192];
++  uint8_t rxCount;
++  Request req;
 +
-+  # FlySky FRM301 (Paladin EV module bay) as external AFHDS3 module. Same
-+  # port as the FRM303 (USART6, 1.5 Mbaud 8N1), but FlySkyOS protocol and
-+  # device address 2 instead of 4. Detected automatically (or selected in
-+  # the module settings), the FRM303 keeps working unchanged.
-+  option(PL18EV_FRM301 "FlySky FRM301 as external AFHDS3 module" ON)
-+  if(PL18EV_FRM301)
-+    add_definitions(-DAFHDS3_FRM301_EXT)
-+  endif()
- else()
-   set(FLAVOUR pl18)
-   add_definitions(-DUSE_HATS_AS_KEYS)
-diff --git a/radio/src/telemetry/telemetry.h b/radio/src/telemetry/telemetry.h
-index fa429d069..e3970eaa5 100644
---- a/radio/src/telemetry/telemetry.h
-+++ b/radio/src/telemetry/telemetry.h
-@@ -49,7 +49,10 @@ constexpr uint8_t TELEMETRY_TIMEOUT10ms = 100; // 1 second
- #define TELEMETRY_SERIAL_8E2           1
- #define TELEMETRY_SERIAL_WITHOUT_DMA   2
- 
--#if defined(CROSSFIRE) || defined(MULTIMODULE) || defined(AFHDS3) || defined(PXX2)
-+#if defined(AFHDS3_FRM301_EXT)
-+// FRM301 sends its 168 byte receiver block after binding (cmd 0x05)
-+#define TELEMETRY_RX_PACKET_SIZE       224
-+#elif defined(CROSSFIRE) || defined(MULTIMODULE) || defined(AFHDS3) || defined(PXX2)
- #define TELEMETRY_RX_PACKET_SIZE       128
- // multi module Spektrum telemetry is 18 bytes, FlySky is 37 bytes
- #else
++  // own request
++  uint8_t frameIndex;
++  bool awaiting;
++  uint8_t retries;
++
++  uint8_t state;
++  tmr10ms_t lastReqTime;   // last request from the module
++  uint8_t pollToggle;
++  uint8_t slotToggle;
++  uint16_t pollCount;
++
++  uint8_t cfgPush;         // config push step 1..5, 0 = idle
++  uint8_t cfgKind;         // 1 = bind, 2 = settings only
++  uint8_t lastPart;        // last config part requested by the module
++  uint8_t part2Repeats;    // repeated requests of config part 2
++  bool part2NoEndByte;     // part 2 without end byte (older firmware)
++
++  uint8_t bindStep;        // bind running
++  tmr10ms_t bindTime;      // last bind push
++  uint8_t postBind;        // after bind: 1 = push settings, 2 = wait
++  tmr10ms_t postBindTime;
++  uint8_t pwrPhase;
++  tmr10ms_t pwrTime;
++  bool pwrReady;           // module came up after the restart
++
++  bool linkUp;             // module up: send channel data continuously
++  bool rxCmdPending;       // RX command 0x7030 after connecting
++  bool standbyQuery;       // request 0x10 after entering standby
++
++  bool rxBlockValid;
++  bool rxBlockNew;         // receiver block received during this bind
++  volatile bool rxBlockSave;
++  volatile bool optionsSave;
++  uint8_t rxBlock[168];    // receiver block (bind result incl. receiver ID)
++};
++
++}  // namespace afhds3
+diff --git a/radio/src/targets/common/arm/CMakeLists.txt b/radio/src/targets/common/arm/CMakeLists.txt
+index 6f1dd861d..b077d7dee 100644
+--- a/radio/src/targets/common/arm/CMakeLists.txt
++++ b/radio/src/targets/common/arm/CMakeLists.txt
+@@ -243,6 +243,7 @@ if(AFHDS3)
+   set(PULSES_SRC
+     ${PULSES_SRC}
+     afhds3.cpp
++    afhds3_frm301.cpp
+     afhds3_transport.cpp
+     )
+ endif()
 -- 
 2.43.0
 
