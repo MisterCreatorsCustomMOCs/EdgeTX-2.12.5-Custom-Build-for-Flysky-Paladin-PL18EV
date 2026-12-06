@@ -1,8 +1,8 @@
 diff --git a/radio/src/targets/pl18/battery_driver.cpp b/radio/src/targets/pl18/battery_driver.cpp
-index de6def4..478056e 100644
+index de6def4..dc599a0 100644
 --- a/radio/src/targets/pl18/battery_driver.cpp
 +++ b/radio/src/targets/pl18/battery_driver.cpp
-@@ -373,6 +373,199 @@ uint16_t get_wCharger_state(uint16_t state)
+@@ -373,6 +373,283 @@ uint16_t get_wCharger_state(uint16_t state)
    return state;
  }
  
@@ -24,14 +24,87 @@ index de6def4..478056e 100644
 +//   checked without USB
 +// - wireless charge current: high after 240 s on the pad, low again after
 +//   60 s without
++// MC 1.5 (checked again against FlySkyOS):
++// - the voltage for the "full" check is only measured while the charger IC
++//   is switched off (3 s pause): 1 s settling, then 5 samples, average
++//   without min/max. While charging the voltage is lifted by the charge
++//   current, so it is not used.
++// - FlySkyOS reads the raw ADC value (Vbat = ADC * 3.3 V * 142 / 22 / 4095)
++//   and corrects it with a curve (voltage calibration, factory value 20).
++//   The 4.15 V limit applies to this corrected value.
++// - the charge screen runs before the mixer task: the filtered analog values
++//   (getBatteryVoltage()) are not updated there, so the voltage was 0 and
++//   "full" was never reached. The raw ADC value is used instead.
 +// ---------------------------------------------------------------------------
 +#define FS_STEP_MS          100
 +#define FS_DEBOUNCE         10    // 1 s
 +#define FS_RUN_STEPS        970   // 97 s charger on
 +#define FS_PAUSE_STEPS      30    // 3 s charger off
-+#define FS_FULL_VOLTAGE     415   // 4.15 V (10 mV)
++#define FS_FULL_VOLTAGE     4150  // 4.15 V (mV, FlySkyOS corrected)
 +#define FS_WL_HIGH_STEPS    2400  // 240 s
 +#define FS_WL_LOW_STEPS     600   // 60 s
++
++// raw battery voltage in mV like FlySkyOS, straight from the ADC
++static uint16_t fsRawMilliVolt()
++{
++  if (adcGetMaxInputs(ADC_INPUT_VBAT) < 1) return 0;
++  uint32_t raw = getAnalogValue(adcGetInputOffset(ADC_INPUT_VBAT)) & 0xFFF;
++  return raw * 468600UL / 90090UL;
++}
++
++// FlySkyOS: signed division rounded to the nearest value
++static int32_t fsRoundDiv(int32_t a, int32_t b)
++{
++  if (b == 0) return 0;
++  if ((a > 0 && b > 0) || (a < 0 && b < 0)) a += b / 2;
++  else a -= b / 2;
++  return a / b;
++}
++
++// FlySkyOS: quadratic Bezier (0,0) (x1,y1) (0x8000,0x8000), 1.15 fixed point
++static uint16_t fsBezier(uint16_t t, uint16_t x1, uint16_t y1)
++{
++  const uint32_t x0 = 0, x2 = 0x8000, y0 = 0, y2 = 0x8000;
++  uint32_t d1 = x1 - x0, d2 = x2 - x1;
++  uint32_t s = 0, step = 0x8000, xv = 0;
++  while (true) {
++    uint32_t ip = s | step;
++    uint32_t a = d1 * ip + (x0 << 15);
++    uint32_t b = d2 * ip + ((uint32_t)x1 << 15);
++    xv = ((((b - a) >> 15) * ip + a + 0x4000) >> 15) & 0xFFFF;
++    if (t >= xv) s = ip;
++    if (t == xv) break;
++    step >>= 1;
++    if (!step) break;
++  }
++  uint32_t n = (s + 1) & 0xFFFF;
++  uint32_t a = d1 * n + (x0 << 15);
++  uint32_t b = d2 * n + ((uint32_t)x1 << 15);
++  uint32_t xn = ((((b - a) >> 15) * n + a + 0x4000) >> 15) & 0xFFFF;
++  if ((int32_t)(xn - xv) <= (int32_t)(t - xv)) s = n;
++  a = (y1 - y0) * s + (y0 << 15);
++  b = (y2 - y1) * s + ((uint32_t)y1 << 15);
++  return ((((b - a) >> 15) * s + a + 0x4000) >> 15) & 0xFFFF;
++}
++
++static uint16_t fsCurve(uint16_t mv, int c, int gain, int bend)
++{
++  if (bend > 0xA3) bend = 0xA3;
++  uint16_t x1 = (uint16_t)(0x4000 - c * bend);
++  uint16_t y1 = (uint16_t)(0x8000 - x1);
++  uint16_t t = (uint16_t)fsRoundDiv((int32_t)mv << 15, 10000);
++  int32_t y = fsBezier(t, x1, y1);
++  int32_t out = fsRoundDiv(y * gain * 100, 0x8000);
++  return limit<int32_t>(0, out, 10000);
++}
++
++// FlySkyOS voltage correction (factory calibration value 20)
++#define FS_VOLT_CAL 20
++static uint16_t fsCorrectedMilliVolt(uint16_t mv)
++{
++  if (mv <= 3550 || mv >= 3750) return fsCurve(mv, FS_VOLT_CAL, 90, 90);
++  return fsCurve(mv, FS_VOLT_CAL - 1, 90, 100);
++}
 +
 +struct FsEnd {
 +  bool full;     // charge pin says "end"
@@ -47,8 +120,9 @@ index de6def4..478056e 100644
 +static uint16_t fsRunCnt = FS_PAUSE_STEPS;
 +static uint8_t fsState = 0;       // 0 = not charging, 1 = charging, 2 = full
 +static uint16_t fsVolt[5];
-+static uint8_t fsVoltIdx = 0;
 +static uint8_t fsVoltCnt = 0;
++static uint8_t fsSettle = 0;
++static uint16_t fsVoltRest = 0;   // mV, corrected, charger off (0 = none yet)
 +static uint16_t fsWlOn = 0;
 +static uint16_t fsWlOff = 0;
 +static bool fsWlHigh = false;
@@ -87,9 +161,8 @@ index de6def4..478056e 100644
 +}
 +
 +// average of 5 voltage samples without the highest and the lowest one
-+static uint16_t fsVoltage()
++static uint16_t fsTrimmedMean()
 +{
-+  if (fsVoltCnt < 5) return 0;
 +  uint32_t sum = 0;
 +  uint16_t vmin = 0xFFFF, vmax = 0;
 +  for (uint8_t i = 0; i < 5; i++) {
@@ -105,12 +178,23 @@ index de6def4..478056e 100644
 +  bool usb = uCharger.isChargerDetectionReady && uCharger.hasCharger;
 +  bool wl = !usb && wCharger.isChargerDetectionReady && wCharger.hasCharger;
 +
-+  // battery voltage (on the charge screen the ADC is read here; while the
-+  // radio runs the mixer task keeps it up to date)
++  // battery voltage like FlySkyOS: only while no charger current flows
++  // (no charger, or the 3 s pause), 1 s settling, then 5 samples
++  // (on the charge screen the ADC is read here; while the radio runs the
++  // mixer task keeps the raw values up to date)
 +  if (!mcRuntimeCharge && fsAdcReady) adcRead();
-+  fsVolt[fsVoltIdx] = getBatteryVoltage();
-+  fsVoltIdx = (fsVoltIdx + 1) % 5;
-+  if (fsVoltCnt < 5) fsVoltCnt++;
++  if ((usb || wl) && fsRun) {
++    fsSettle = 0;
++    fsVoltCnt = 0;
++  } else if (fsSettle < FS_DEBOUNCE) {
++    fsSettle++;
++  } else {
++    fsVolt[fsVoltCnt++] = fsCorrectedMilliVolt(fsRawMilliVolt());
++    if (fsVoltCnt >= 5) {
++      fsVoltCnt = 0;
++      fsVoltRest = fsTrimmedMean();
++    }
++  }
 +
 +  // charge pin only while the charger is enabled
 +  if (!usb || !fsRun) fsEndReset(fsUsbEnd);
@@ -123,7 +207,7 @@ index de6def4..478056e 100644
 +  } else {
 +    FsEnd& e = usb ? fsUsbEnd : fsWlEnd;
 +    if (e.ready) {
-+      if (e.full && fsVoltage() >= FS_FULL_VOLTAGE) {
++      if (e.full && fsVoltRest >= FS_FULL_VOLTAGE) {
 +        fsState = 2;
 +      } else if (fsState != 2) {
 +        fsState = 1;
@@ -202,7 +286,7 @@ index de6def4..478056e 100644
  uint16_t get_battery_charge_state()
  {
    uint16_t state = CHARGE_UNKNOWN;
-@@ -389,6 +582,8 @@ uint16_t get_battery_charge_state()
+@@ -389,6 +666,8 @@ uint16_t get_battery_charge_state()
    return state;
  }
  
@@ -211,7 +295,7 @@ index de6def4..478056e 100644
  bool isChargerActive()
  {
    mcRuntimeCharge = false;  // MC: avoid concurrent polling from per10ms()  
-@@ -430,7 +625,8 @@ void battery_charge_init()
+@@ -430,7 +709,8 @@ void battery_charge_init()
  #endif
  
    // USB charger state init
@@ -221,7 +305,7 @@ index de6def4..478056e 100644
    DISABLE_UCHARGER();
  #else
    ENABLE_UCHARGER();
-@@ -450,8 +646,13 @@ void battery_charge_init()
+@@ -450,8 +730,13 @@ void battery_charge_init()
  #endif  // defined(WCHARGER_I_CONTROL_GPIO)
  
    // Wireless charger state init
@@ -235,7 +319,7 @@ index de6def4..478056e 100644
    wCharger.hasCharger = IS_WCHARGER_ACTIVE();
    wCharger.isChargerDetectionReady = false;
    wCharger.stableSamplingCount = 0;
-@@ -492,6 +693,9 @@ static void mcStoreBattSettings()
+@@ -492,6 +777,9 @@ static void mcStoreBattSettings()
  // when the SD card is read)
  void mcLoadBattSettings()
  {
@@ -245,3 +329,18 @@ index de6def4..478056e 100644
    __HAL_RCC_PWR_CLK_ENABLE();
    HAL_PWR_EnableBkUpAccess();
    uint32_t v = MC_BKP_REG;
+@@ -515,7 +803,14 @@ static void mcUpdateLevel(uint16_t chargeState)
+   uint32_t sum = 0;
+   for (int i = 0; i < 4; i++) {
+     adcRead();
++#if defined(RADIO_PL18EV)
++    // MC 1.5: raw ADC, the filtered values are not updated on the charge
++    // screen (EdgeTX scale incl. the voltage calibration of the radio)
++    sum += (uint32_t)(getAnalogValue(adcGetInputOffset(ADC_INPUT_VBAT)) & 0xFFF) *
++           (1000 + g_eeGeneral.txVoltageCalibration) / 1924;
++#else
+     sum += getBatteryVoltage();
++#endif
+   }
+   mcVolt = sum / 4;
+ 

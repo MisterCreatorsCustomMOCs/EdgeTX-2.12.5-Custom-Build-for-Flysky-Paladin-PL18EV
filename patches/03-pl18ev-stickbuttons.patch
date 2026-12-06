@@ -1,71 +1,403 @@
+diff --git a/radio/src/datastructs.h b/radio/src/datastructs.h
+index e4a614b..a73006a 100644
+--- a/radio/src/datastructs.h
++++ b/radio/src/datastructs.h
+@@ -90,6 +90,8 @@ static inline void check_struct()
+ #elif defined(COLORLCD)
+   #if defined(IMU)
+     CHKSIZE(RadioData, 1060);
++  #elif defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++    CHKSIZE(RadioData, 1059 + 12);  // MC: learned stick button levels
+   #else
+     CHKSIZE(RadioData, 1059);
+   #endif
+diff --git a/radio/src/datastructs_private.h b/radio/src/datastructs_private.h
+index d68ea7f..e67b1d5 100644
+--- a/radio/src/datastructs_private.h
++++ b/radio/src/datastructs_private.h
+@@ -1184,6 +1184,18 @@ PACK(struct RadioData {
+   NOBACKUP(QuickMenuPage qmFavorites[MAX_QM_FAVORITES]);
+ #endif
+ 
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++  // MC: learned raw ADC levels of the 3-state stick buttons (EXT3/EXT4):
++  // rest, up, down. Bit 15 = learned, bits 0..11 = raw value. 0 = not
++  // learned, then the calibrated values are used (MC 1.2/1.3 logic).
++  NOBACKUP(uint16_t mcBtn3Rest);
++  NOBACKUP(uint16_t mcBtn3Up);
++  NOBACKUP(uint16_t mcBtn3Down);
++  NOBACKUP(uint16_t mcBtn4Rest);
++  NOBACKUP(uint16_t mcBtn4Up);
++  NOBACKUP(uint16_t mcBtn4Down);
++#endif
++
+   NOBACKUP(uint8_t getBrightness() const
+   {
+ #if defined(OLED_SCREEN)
+diff --git a/radio/src/gui/colorlcd/CMakeLists.txt b/radio/src/gui/colorlcd/CMakeLists.txt
+index eb39693..e6a9e47 100644
+--- a/radio/src/gui/colorlcd/CMakeLists.txt
++++ b/radio/src/gui/colorlcd/CMakeLists.txt
+@@ -92,6 +92,7 @@ set(GUI_SRC
+   radio/radio_calibration.cpp
+   radio/radio_diaganas.cpp
+   radio/radio_diagkeys.cpp
++  radio/radio_stickbuttons.cpp
+   radio/radio_hardware.cpp
+   radio/radio_sdmanager.cpp
+   radio/radio_setup.cpp
+diff --git a/radio/src/gui/colorlcd/radio/radio_hardware.cpp b/radio/src/gui/colorlcd/radio/radio_hardware.cpp
+index bf4f841..fb6d9d3 100644
+--- a/radio/src/gui/colorlcd/radio/radio_hardware.cpp
++++ b/radio/src/gui/colorlcd/radio/radio_hardware.cpp
+@@ -20,6 +20,15 @@
+  */
+ 
+ #include "radio_hardware.h"
++#include "radio_stickbuttons.h"
++
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++#if defined(ALL_LANGS)
++static const char* STR_MC_STICKBTN_FN() { return "Stick buttons"; }
++#else
++static const char* const STR_MC_STICKBTN = "Stick buttons";
++#endif
++#endif
+ 
+ #include "hal/adc_driver.h"
+ #include "hw_extmodule.h"
+@@ -193,6 +202,10 @@ void RadioHardwarePage::build(Window* window)
+     {STR_DEF(STR_SWITCHES), []() { new HWInputDialog<HWSwitches>(STR_SWITCHES, HWSwitches::SW_WINDOW_WIDTH); }},
+ #if defined(FUNCTION_SWITCHES)
+     {STR_DEF(STR_FUNCTION_SWITCHES), []() { new RadioFunctionSwitches(); }},
++#endif
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++    // MC: learn the 3-state stick buttons EXT3/EXT4
++    {STR_DEF(STR_MC_STICKBTN), []() { new RadioStickButtonsPage(); }},
+ #endif
+   });
+ 
+diff --git a/radio/src/gui/colorlcd/radio/radio_stickbuttons.cpp b/radio/src/gui/colorlcd/radio/radio_stickbuttons.cpp
+new file mode 100644
+index 0000000..0cbdc6c
+--- /dev/null
++++ b/radio/src/gui/colorlcd/radio/radio_stickbuttons.cpp
+@@ -0,0 +1,124 @@
++/*
++ * MisterCreators Custom MOCs: learn the 3-state stick buttons (EXT3/EXT4)
++ * of the Paladin PL18EV.
++ *
++ * For each button the raw ADC level is stored for rest, up and down
++ * (g_eeGeneral.mcBtn3xxx / mcBtn4xxx). The mixer then picks the nearest
++ * level (mixer.cpp). Needed because the levels differ between radios.
++ */
++
++#include "radio_stickbuttons.h"
++
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++
++#include "edgetx.h"
++#include "mc_stickbuttons.h"
++#include "button.h"
++#include "static.h"
++#include "page.h"
++
++static const char* const posName[3] = {"Rest", "Up", "Down"};
++
++class StickButtonRow : public Window
++{
++ public:
++  StickButtonRow(Window* parent, uint8_t k) :
++      Window(parent, {0, 0, LV_PCT(100), LV_SIZE_CONTENT}), k(k)
++  {
++    setFlexLayout(LV_FLEX_FLOW_COLUMN, PAD_TINY);
++
++    // title line: name, raw value, detected position
++    new DynamicText(this, {0, 0, LV_PCT(100), 0}, [=]() {
++      char s[64];
++      uint16_t raw = mcStickButtonRaw(k);
++      if (mcStickButtonInput(k) < 0) {
++        snprintf(s, sizeof(s), "EXT%d: not available", k + 3);
++      } else if (mcStickButtonLearned(k)) {
++        int8_t st = mcStickButtonState(k);
++        snprintf(s, sizeof(s), "EXT%d   raw %4d   ->  %s (%+d%%)", k + 3, raw,
++                 st == 0 ? "Rest" : (st > 0 ? "Up" : "Down"), st * 100);
++      } else {
++        snprintf(s, sizeof(s), "EXT%d   raw %4d   (not learned, uses calibration)",
++                 k + 3, raw);
++      }
++      return std::string(s);
++    });
++
++    auto line = new Window(this, {0, 0, LV_PCT(100), LV_SIZE_CONTENT});
++    line->setFlexLayout(LV_FLEX_FLOW_ROW, PAD_SMALL);
++
++    coord_t w = (LCD_W - PAD_MEDIUM * 2 - PAD_SMALL * 3) / 4 - 2;
++    for (uint8_t p = 0; p < 3; p++) {
++      btn[p] = new TextButton(line, {0, 0, w, BTN_H}, "", [=]() -> uint8_t {
++        *mcStickButtonLevel(k, p) = mcStickButtonRaw(k) | MC_BTN_LEARNED;
++        storageDirty(EE_GENERAL);
++        update();
++        return 0;
++      });
++    }
++    new TextButton(line, {0, 0, w, BTN_H}, "Reset", [=]() -> uint8_t {
++      for (uint8_t p = 0; p < 3; p++) *mcStickButtonLevel(k, p) = 0;
++      storageDirty(EE_GENERAL);
++      update();
++      return 0;
++    });
++
++    update();
++  }
++
++  void checkEvents() override
++  {
++    Window::checkEvents();
++    update();
++  }
++
++ protected:
++  uint8_t k;
++  TextButton* btn[3] = {};
++  uint16_t shown[3] = {0xFFFF, 0xFFFF, 0xFFFF};
++  int8_t shownState = -2;
++
++  static LAYOUT_VAL_SCALED(BTN_H, 48)
++
++  void update()
++  {
++    bool learned = mcStickButtonLearned(k);
++    int8_t st = learned ? mcStickButtonState(k) : 9;
++    for (uint8_t p = 0; p < 3; p++) {
++      uint16_t l = *mcStickButtonLevel(k, p);
++      if (l != shown[p]) {
++        shown[p] = l;
++        char s[24];
++        if (l & MC_BTN_LEARNED)
++          snprintf(s, sizeof(s), "%s\n%d", posName[p], l & MC_BTN_VALUE);
++        else
++          snprintf(s, sizeof(s), "%s\n---", posName[p]);
++        btn[p]->setText(s);
++      }
++    }
++    if (st != shownState) {
++      shownState = st;
++      static const int8_t posVal[3] = {0, 1, -1};
++      for (uint8_t p = 0; p < 3; p++) btn[p]->check(st == posVal[p]);
++    }
++  }
++};
++
++RadioStickButtonsPage::RadioStickButtonsPage() : Page(ICON_RADIO_HARDWARE)
++{
++  header->setTitle(STR_HARDWARE);
++  header->setTitle2("Stick buttons");
++
++  body->setFlexLayout(LV_FLEX_FLOW_COLUMN, PAD_MEDIUM);
++
++  new StaticText(body, {0, 0, LV_PCT(100), 0},
++                 "Hold the stick button in a position and tap the matching "
++                 "field (Rest, Up, Down). Do this for both buttons.\n"
++                 "Reset = use the calibration again (MC 1.3 behaviour).",
++                 COLOR_THEME_PRIMARY1_INDEX, FONT(XS));
++
++  new StickButtonRow(body, 0);
++  new StickButtonRow(body, 1);
++}
++
++#endif
+diff --git a/radio/src/gui/colorlcd/radio/radio_stickbuttons.h b/radio/src/gui/colorlcd/radio/radio_stickbuttons.h
+new file mode 100644
+index 0000000..81dc2d3
+--- /dev/null
++++ b/radio/src/gui/colorlcd/radio/radio_stickbuttons.h
+@@ -0,0 +1,17 @@
++/*
++ * MisterCreators Custom MOCs: learn the 3-state stick buttons (EXT3/EXT4)
++ * of the Paladin PL18EV.
++ */
++#pragma once
++
++#include "page.h"
++
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++
++class RadioStickButtonsPage : public Page
++{
++ public:
++  RadioStickButtonsPage();
++};
++
++#endif
+diff --git a/radio/src/mc_stickbuttons.h b/radio/src/mc_stickbuttons.h
+new file mode 100644
+index 0000000..6c930ca
+--- /dev/null
++++ b/radio/src/mc_stickbuttons.h
+@@ -0,0 +1,27 @@
++/*
++ * MisterCreators Custom MOCs: 3-state stick buttons of the Paladin PL18EV
++ * (inputs EXT3 / EXT4). See mixer.cpp.
++ */
++#pragma once
++
++#include <stdint.h>
++
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++
++#define MC_BTN_LEARNED   0x8000
++#define MC_BTN_VALUE     0x0FFF
++
++enum McStickBtnPos { MC_BTN_REST = 0, MC_BTN_UP = 1, MC_BTN_DOWN = 2 };
++
++// ADC input index of EXT3 (k = 0) / EXT4 (k = 1), -1 if not present
++int8_t mcStickButtonInput(uint8_t k);
++// raw ADC value (0..4095) of the button
++uint16_t mcStickButtonRaw(uint8_t k);
++// learned levels in g_eeGeneral (pos = McStickBtnPos)
++uint16_t* mcStickButtonLevel(uint8_t k, uint8_t pos);
++// true if all three levels of button k are learned
++bool mcStickButtonLearned(uint8_t k);
++// last debounced state: 0 = rest, 1 = up, -1 = down
++int8_t mcStickButtonState(uint8_t k);
++
++#endif
 diff --git a/radio/src/mixer.cpp b/radio/src/mixer.cpp
-index 4af396c..d2f5764 100644
+index 4af396c..24a1c8b 100644
 --- a/radio/src/mixer.cpp
 +++ b/radio/src/mixer.cpp
-@@ -570,6 +570,44 @@ void evalTrims()
+@@ -570,6 +570,99 @@ void evalTrims()
  }
  
  // TODO: move to analogs.cpp
 +#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
 +/*
 + * MC: the buttons on top of the Paladin EV sticks (inputs EXT3 / EXT4) are
-+ * 3-state resistor buttons, read by EdgeTX like pots. Calibrated values:
++ * 3-state resistor buttons, read by EdgeTX like pots.
++ * Output: rest 0, up +100 %, down -100 %.
++ *
++ * Learned (MC 1.4, Hardware -> Stick buttons): the raw ADC levels for rest,
++ * up and down are stored per button in the radio settings, the nearest one
++ * wins. The levels differ between radios (hardware revisions), so this
++ * works without calibration.
++ * Not learned: calibrated values as in MC 1.2/1.3
 + *   not pressed = +100 %, pressed down = 0 %, pressed up = -100 %.
-+ * Turned into a centered value here: rest 0, up +100 %, down -100 %.
-+ * Debounced (50 ms), because the signal passes the "down" level on its way
-+ * from rest to up. Same as the btn3p.lua mixer script, which it replaces.
-+ * The buttons must be calibrated (press up and down while calibrating).
++ * Debounced (50 ms), because the signal can pass another level on its way.
++ * Replaces the btn3p.lua mixer script.
 + */
++#include "mc_stickbuttons.h"
++
 +#define STICKBTN_DEBOUNCE 5  // 10 ms steps
++
++static int8_t stickBtnState[2], stickBtnCand[2];
++static tmr10ms_t stickBtnCandTime[2];
++
++int8_t mcStickButtonInput(uint8_t k)
++{
++  static int8_t btnIdx[2] = {-2, -2};
++  if (btnIdx[0] == -2) {
++    btnIdx[0] = adcGetInputIdx("EXT3", 4);
++    btnIdx[1] = adcGetInputIdx("EXT4", 4);
++  }
++  return k < 2 ? btnIdx[k] : -1;
++}
++
++uint16_t mcStickButtonRaw(uint8_t k)
++{
++  int8_t idx = mcStickButtonInput(k);
++  return idx >= 0 ? getAnalogValue(idx) & MC_BTN_VALUE : 0;
++}
++
++uint16_t* mcStickButtonLevel(uint8_t k, uint8_t pos)
++{
++  uint16_t* l = k ? &g_eeGeneral.mcBtn4Rest : &g_eeGeneral.mcBtn3Rest;
++  return l + pos;  // Rest, Up, Down follow each other
++}
++
++bool mcStickButtonLearned(uint8_t k)
++{
++  for (uint8_t p = 0; p < 3; p++)
++    if (!(*mcStickButtonLevel(k, p) & MC_BTN_LEARNED)) return false;
++  return true;
++}
++
++int8_t mcStickButtonState(uint8_t k) { return k < 2 ? stickBtnState[k] : 0; }
 +
 +static int16_t stickButtonValue(uint8_t k, int16_t v)
 +{
-+  static int8_t state[2], cand[2];
-+  static tmr10ms_t candTime[2];
-+
-+  // v = calibrated value -1024..1024: pick the nearest of +100/0/-100 %
 +  int8_t c;
-+  if (v > RESX / 2)
-+    c = 0;   // not pressed (+100 %)
-+  else if (v < -RESX / 2)
-+    c = 1;   // pressed up (-100 %)
-+  else
-+    c = -1;  // pressed down (0 %)
++  if (mcStickButtonLearned(k)) {
++    // nearest learned raw level
++    static const int8_t posVal[3] = {0, 1, -1};  // rest, up, down
++    int32_t raw = mcStickButtonRaw(k);
++    int32_t best = INT32_MAX;
++    c = 0;
++    for (uint8_t p = 0; p < 3; p++) {
++      int32_t d = raw - (int32_t)(*mcStickButtonLevel(k, p) & MC_BTN_VALUE);
++      if (d < 0) d = -d;
++      if (d < best) {
++        best = d;
++        c = posVal[p];
++      }
++    }
++  } else {
++    // v = calibrated value -1024..1024: pick the nearest of +100/0/-100 %
++    if (v > RESX / 2)
++      c = 0;   // not pressed (+100 %)
++    else if (v < -RESX / 2)
++      c = 1;   // pressed up (-100 %)
++    else
++      c = -1;  // pressed down (0 %)
++  }
 +
 +  tmr10ms_t now = get_tmr10ms();
-+  if (c != cand[k]) {
-+    cand[k] = c;
-+    candTime[k] = now;
++  if (c != stickBtnCand[k]) {
++    stickBtnCand[k] = c;
++    stickBtnCandTime[k] = now;
 +  }
-+  if (cand[k] != state[k] && (tmr10ms_t)(now - candTime[k]) >= STICKBTN_DEBOUNCE)
-+    state[k] = cand[k];
++  if (stickBtnCand[k] != stickBtnState[k] &&
++      (tmr10ms_t)(now - stickBtnCandTime[k]) >= STICKBTN_DEBOUNCE)
++    stickBtnState[k] = stickBtnCand[k];
 +
-+  return state[k] * RESX;
++  return stickBtnState[k] * RESX;
 +}
 +#endif
 +
  void evalInputs(uint8_t mode)
  {
    BeepANACenter anaCenter = 0;
-@@ -588,6 +626,18 @@ void evalInputs(uint8_t mode)
+@@ -588,6 +681,11 @@ void evalInputs(uint8_t mode)
      // [0..2048] -> [-1024..1024]
      v -= RESX;
  
 +#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
-+    {
-+      static int8_t btnIdx[2] = {-2, -2};
-+      if (btnIdx[0] == -2) {
-+        btnIdx[0] = adcGetInputIdx("EXT3", 4);
-+        btnIdx[1] = adcGetInputIdx("EXT4", 4);
-+      }
-+      if (i == btnIdx[0]) v = stickButtonValue(0, v);
-+      else if (i == btnIdx[1]) v = stickButtonValue(1, v);
-+    }
++    if (i == mcStickButtonInput(0)) v = stickButtonValue(0, v);
++    else if (i == mcStickButtonInput(1)) v = stickButtonValue(1, v);
 +#endif
 +
  #if defined(STICK_DEAD_ZONE)
      // dead zone invented by FlySky in my opinion it should goes into ADC
      if (g_eeGeneral.stickDeadZone && ch != inputMappingGetThrottle()) {
+diff --git a/radio/src/storage/yaml/yaml_datastructs_pl18.cpp b/radio/src/storage/yaml/yaml_datastructs_pl18.cpp
+index 2e78f25..f8c8677 100644
+--- a/radio/src/storage/yaml/yaml_datastructs_pl18.cpp
++++ b/radio/src/storage/yaml/yaml_datastructs_pl18.cpp
+@@ -450,6 +450,14 @@ static const struct YamlNode struct_RadioData[] = {
+   YAML_UNSIGNED( "pwrOffIfInactive", 8 ),
+   YAML_ARRAY("keyShortcuts", 8, 6, struct_QuickMenuPage, NULL),
+   YAML_ARRAY("qmFavorites", 8, 12, struct_QuickMenuPage, NULL),
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)  // MC: stick buttons
++  YAML_UNSIGNED( "mcBtn3Rest", 16 ),
++  YAML_UNSIGNED( "mcBtn3Up", 16 ),
++  YAML_UNSIGNED( "mcBtn3Down", 16 ),
++  YAML_UNSIGNED( "mcBtn4Rest", 16 ),
++  YAML_UNSIGNED( "mcBtn4Up", 16 ),
++  YAML_UNSIGNED( "mcBtn4Down", 16 ),
++#endif
+   YAML_END
+ };
+ static const struct YamlNode struct_unsigned_8[] = {
 diff --git a/radio/util/hw_defs/pot_config.py b/radio/util/hw_defs/pot_config.py
 index 04a62b0..2c0b448 100644
 --- a/radio/util/hw_defs/pot_config.py
