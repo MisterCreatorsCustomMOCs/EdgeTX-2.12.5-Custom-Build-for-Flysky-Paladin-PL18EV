@@ -2,7 +2,7 @@
 
 # EdgeTX 2.12.5 – FRM301 Support for Flysky Paladin PL18EV
 
-**Firmware MC 1.3** · based on EdgeTX 2.12.5 · made by **MisterCreators Custom MOCs** ([mistercreator.de](https://mistercreator.de))
+**Firmware MC 1.5** · based on EdgeTX 2.12.5 · made by **MisterCreators Custom MOCs** ([mistercreator.de](https://mistercreator.de))
 
 This package adds support for the **FlySky FRM301** RF module (the module that ships with the
 Paladin PL18EV) to EdgeTX 2.12.5. The FRM301 is used as an external **AFHDS3** module, just like
@@ -10,7 +10,7 @@ the FRM303. Binding, two-way telemetry, channel output and automatic reconnect a
 all work, and the receiver ID is stored in the model file.
 
 On top of that, the package fixes the 3-state stick buttons (EXT3/EXT4), brings a charging logic
-modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.3**.
+modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.5**.
 
 ![External RF set to AFHDS3 (screenshot from MC 1.2)](images/module_auto.png)
 
@@ -33,25 +33,27 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.3**.
   connects again by itself after switching the radio off and on.
 - **Receiver options:** bus type (e.g. SBUS) and PWM are set on the radio and sent to the module.
 - **Stick buttons EXT3/EXT4:** the buttons on top of the sticks give clean values: rest 0 %,
-  up +100 %, down −100 %. No Lua mixer script needed any more.
+  up +100 %, down −100 %. No Lua mixer script needed any more. Since MC 1.4 the three positions
+  can be learned per button (*Hardware → Stick buttons*), so they also work on radios whose
+  buttons give different levels.
 - **Charging like FlySkyOS:** charge screen with battery voltage and percent, LED bar, USB and
   wireless charging, no low-battery warning while a charger is connected.
 - **Internal module on the Bluetooth port:** CRSF (e.g. the MC Brick Bridge) or MULTI
   (4in1 multiprotocol module), selectable in the hardware settings, power switched by the
   firmware.
 - **New Lua functions:** `usbConnected()` and `getChargeState()`.
-- **Version page** shows *MC 1.3 (based on EdgeTX 2.12.5)*. Companion and the SD card check keep
+- **Version page** shows *MC 1.5 (based on EdgeTX 2.12.5)*. Companion and the SD card check keep
   working.
 
 ## Contents of this folder
 
 | File / folder | Description |
 |---------------|-------------|
-| `EdgeTX-2.12.5-PL18EV-MC1.3.bin` | Ready-to-flash firmware **MC 1.3** for the Paladin PL18EV, contains all patches below |
-| `EdgeTX-2.12.5-PL18EV-MC1.2.bin` | Previous version MC 1.2 |
+| `EdgeTX-2.12.5-PL18EV-MC1.5.bin` | Ready-to-flash firmware **MC 1.5** for the Paladin PL18EV, contains all patches below |
+| `EdgeTX-2.12.5-PL18EV-MC1.4.bin`, `…MC1.3.bin`, `…MC1.2.bin` | Previous versions |
 | `patches/01-pl18ev-mc-custom.patch` | Base of the MC build: internal Crossfire on the Bluetooth port, Lua `usbConnected()` / `getChargeState()`, charge screen, version display |
 | `patches/02-pl18ev-frm301.patch` | **FRM301 support** as an external AFHDS3 module |
-| `patches/03-pl18ev-stickbuttons.patch` | Stick buttons EXT3/EXT4: rest 0 %, up +100 %, down −100 % |
+| `patches/03-pl18ev-stickbuttons.patch` | Stick buttons EXT3/EXT4: rest 0 %, up +100 %, down −100 %, positions can be learned |
 | `patches/04-pl18ev-charging.patch` | Charging logic as in FlySkyOS (charge screen while the radio is off) |
 | `patches-main/` | FRM301, stick buttons, internal module and charging as separate commits for EdgeTX `main` (3.0), for the pull requests |
 
@@ -63,7 +65,7 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.3**.
 - A PC with **Chrome or Edge** (for EdgeTX Buddy) and a USB cable.
 - The battery fully charged.
 
-## Installation – flashing MC 1.3 with EdgeTX Buddy
+## Installation – flashing MC 1.5 with EdgeTX Buddy
 
 ### Before you start
 
@@ -84,7 +86,7 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.3**.
    radio now shows up as a DFU device (the display stays dark).
 5. Open **https://buddy.edgetx.org** in **Chrome or Edge**.
 6. Go to **Flash**. Instead of picking a version from the list, choose the **local firmware file**
-   (file upload) and select `EdgeTX-2.12.5-PL18EV-MC1.3.bin`.
+   (file upload) and select `EdgeTX-2.12.5-PL18EV-MC1.5.bin`.
 7. Click **Flash via USB**, pick the DFU device (**STM32 BOOTLOADER**) in the browser dialog and
    wait (about 2 minutes). **Don't unplug the cable while flashing.**
 8. When Buddy says it's done, unplug the USB cable and briefly press the lower hidden button
@@ -94,7 +96,7 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.3**.
 ![About EdgeTX page after flashing](images/version.png)
 
 Under *Radio Setup → About EdgeTX* (the **i** tab) you now see
-**"VERS: MC 1.3 (based on EdgeTX 2.12.5)"** and **"BUILD: MisterCreators Custom MOCs"**.
+**"VERS: MC 1.5 (based on EdgeTX 2.12.5)"** and **"BUILD: MisterCreators Custom MOCs"**.
 
 ### Alternative: EdgeTX bootloader (no PC driver needed)
 **WARNING:** this method is known to fail sometimes, and the radio then
@@ -107,9 +109,9 @@ Flashing with EdgeTX Buddy is therefore recommended!
    buttons**.
 4. In the bootloader choose **Write Firmware** and select the file.
 
-### Updating from MC 1.0, MC 1.1 or MC 1.2
+### Updating from MC 1.0 – MC 1.4
 
-Simply flash MC 1.3 over it. Models and settings are kept, and the FRM301 doesn't need to be
+Simply flash MC 1.5 over it. Models and settings are kept, and the FRM301 doesn't need to be
 bound again.
 
 ### Going back
@@ -182,7 +184,7 @@ changing the model settings.
 
 ### 5. Stick buttons (EXT3 / EXT4)
 
-The buttons on top of the sticks are 3-position buttons. With MC 1.3 they give:
+The buttons on top of the sticks are 3-position buttons. With MC 1.4 they give:
 
 | Button | Value |
 |--------|-------|
@@ -199,9 +201,28 @@ The buttons on top of the sticks are 3-position buttons. With MC 1.3 they give:
 The screenshots show *Radio Setup → Hardware → Calibrated analogs* with both stick buttons
 (entries **12** and **13**) pressed up (+100), not pressed (0) and pressed down (−100).
 
-**Calibrate them once:** *System → Hardware → Calibration*, and press each button once up and
-once down during the calibration. If a model still uses the Lua mixer script `btn3p.lua`,
-remove it from that model, otherwise the value is converted twice.
+**Learn them once (recommended, MC 1.4):** *System → Hardware → Stick buttons*. The page shows
+both buttons (EXT3 and EXT4) with their live raw value. For each button:
+
+1. Leave the button alone and tap **Rest**.
+2. Hold the button up and tap **Up**.
+3. Hold the button down and tap **Down**.
+
+The learned value is shown on each field, and the field of the position that is currently
+detected is highlighted, so you can check the result right away. The values are saved in the
+radio settings. **Reset** deletes the learned values of that button.
+
+Why: the levels of these buttons differ between radios (hardware revisions). On some radios the
+calibration-based detection of MC 1.2/1.3 gives −100 % at rest and +100 % for every press.
+With learned values the radio simply picks the nearest of the three levels, independent of the
+calibration.
+
+**Without learning** (or after **Reset**) the buttons work as in MC 1.3: calibrate them once
+under *System → Hardware → Calibration* and press each button once up and once down during the
+calibration. This is enough on radios where it already worked with MC 1.3.
+
+If a model still uses the Lua mixer script `btn3p.lua`, remove it from that model, otherwise the
+value is converted twice.
 
 You can then use EXT3 and EXT4 as a source anywhere in EdgeTX, e.g. in mixes or logical switches.
 
@@ -275,10 +296,10 @@ end
 | Module isn't detected | Check that **Mode** is **AFHDS3** and wait a few seconds: as long as no module answers, the radio switches between FRM301 and FRM303 every 2 s. The title of **Module options** shows which module was detected. |
 | No telemetry | Set **Telemetry type** to **Unicast/Telemetry** and bind again. |
 | Bind doesn't finish | Is the receiver really in bind mode? The short module restart after tapping **Bind** is normal. Tap **Bind** again if needed. |
-| Receiver doesn't reconnect after a restart | Bind once more with MC 1.3, the receiver ID is then saved in the model. |
-| Stick buttons give odd values | Check them under *Hardware → Calibrated analogs*, calibrate them (see above) and remove `btn3p.lua` from the model. |
+| Receiver doesn't reconnect after a restart | Bind once more with MC 1.3 or newer, the receiver ID is then saved in the model. |
+| Stick buttons give odd values (e.g. −100 % at rest, +100 % for every press) | Learn them under *Hardware → Stick buttons* (see above) and remove `btn3p.lua` from the model. |
 | Storage warnings after a detour to FlySkyOS | Back up the SD card / internal storage and format it, then copy your files back. |
-| *About EdgeTX* doesn't show MC 1.3 | The flash didn't finish. Flash again and don't unplug the cable during flashing. |
+| *About EdgeTX* doesn't show MC 1.5 | The flash didn't finish. Flash again and don't unplug the cable during flashing. |
 
 Always test range and failsafe before flying or driving.
 
@@ -295,7 +316,7 @@ git apply ../patches/02-pl18ev-frm301.patch
 git apply ../patches/03-pl18ev-stickbuttons.patch
 git apply ../patches/04-pl18ev-charging.patch
 mkdir build && cd build
-cmake -DPCB=PL18 -DPCBREV=PL18EV -DPL18EV_INTERNAL_CRSF=ON -DMC_VERSION=1.3 -DCMAKE_BUILD_TYPE=Release ..
+cmake -DPCB=PL18 -DPCBREV=PL18EV -DPL18EV_INTERNAL_CRSF=ON -DMC_VERSION=1.5 -DCMAKE_BUILD_TYPE=Release ..
 make firmware
 ```
 
@@ -356,12 +377,16 @@ the pull request for EdgeTX `main`. The FRM303 keeps working unchanged.
 
 | File | Change |
 |------|--------|
-| `mixer.cpp` | The buttons on top of the sticks (EXT3/EXT4) are 3-position resistor buttons. The calibrated value is converted: rest 0 %, up +100 %, down −100 %. With 50 ms debouncing, because on its way to "up" the signal briefly passes the "down" level. Replaces the Lua mixer script `btn3p.lua`. |
+| `mixer.cpp` | The buttons on top of the sticks (EXT3/EXT4) are 3-position resistor buttons, converted to rest 0 %, up +100 %, down −100 %. If the three positions of a button are learned, the raw ADC value is compared with the learned levels and the nearest one wins (independent of the calibration). Otherwise the calibrated value is used as in MC 1.3. With 50 ms debouncing, because on its way to a position the signal can briefly pass another level. Replaces the Lua mixer script `btn3p.lua`. |
+| `mc_stickbuttons.h` (new) | Small interface between mixer and settings page (raw value, learned levels, detected position) |
+| `gui/colorlcd/radio/radio_stickbuttons.cpp/.h` (new) | Page *Hardware → Stick buttons*: live raw value and detected position per button, fields **Rest / Up / Down** to store the current raw value, **Reset** |
+| `gui/colorlcd/radio/radio_hardware.cpp`, `gui/colorlcd/CMakeLists.txt` | Button **Stick buttons** in the *Inputs* group of the hardware page |
+| `datastructs_private.h`, `datastructs.h`, `storage/yaml/yaml_datastructs_pl18.cpp` | Radio settings `mcBtn3Rest/Up/Down` and `mcBtn4Rest/Up/Down` (raw value + "learned" bit, 0 = not learned), CHKSIZE adjusted. Existing `radio.yml` files keep working. |
 | `util/hw_defs/pot_config.py` | Default type of EXT3/EXT4 changed from `MULTIPOS` to `POT_CENTER` |
 
-Important: calibrate the buttons once (*System → Hardware → Calibration*, press each button once
-up and once down). Remove an existing `btn3p.lua` from the model afterwards, otherwise the value
-is converted twice.
+Important: learn the buttons once (*System → Hardware → Stick buttons*) or calibrate them
+(*System → Hardware → Calibration*, press each button once up and once down). Remove an existing
+`btn3p.lua` from the model afterwards, otherwise the value is converted twice.
 
 ### 04 – Charging logic (`pl18ev-charging.patch`)
 
@@ -369,7 +394,7 @@ Modelled on FlySkyOS (Paladin EV firmware 1.0.9, charge task every 100 ms):
 
 | File | Change |
 |------|--------|
-| `targets/pl18/battery_driver.cpp` | The charge pin (USB PB13, wireless PI10) only counts after 1 s at the same level. "Full" only when the pin reports end of charge **and** the battery voltage (5 samples averaged without min/max) is at least 4.15 V. Once "full", it stays full until the charger is unplugged. The charger chip is switched on for 97 s and off for 3 s (restarts the charge cycle, the pin is ignored during the pause). Only one charger is active at a time, USB has priority. The wireless charge current is raised after 240 s and lowered again 60 s after taking the radio off the charger. |
+| `targets/pl18/battery_driver.cpp` | The charge pin (USB PB13, wireless PI10) only counts after 1 s at the same level. "Full" only when the pin reports end of charge **and** the battery voltage is at least 4.15 V. Like FlySkyOS, this voltage is only measured while the charger IC is switched off (no charger, or the 3 s pause): 1 s settling, then 5 samples averaged without min/max, taken from the raw ADC value and corrected with the FlySkyOS voltage curve (factory calibration value). Since MC 1.5 the charge screen reads the raw ADC value, because the filtered analog values are not updated before the radio has started (in MC 1.2–1.4 the voltage was 0 there, so "full" was never reached and no voltage was shown). Once "full", it stays full until the charger is unplugged. The charger chip is switched on for 97 s and off for 3 s (restarts the charge cycle, the pin is ignored during the pause). Only one charger is active at a time, USB has priority. The wireless charge current is raised after 240 s and lowered again 60 s after taking the radio off the charger. |
 
 **Status:** still being tested. Feedback on how it behaves on the charging cable is welcome.
 
@@ -390,6 +415,17 @@ show the settings **RF-Modul** and **Two way** from MC 1.2 (see *How to use → 
 
 ## Changelog
 
+- **MC 1.5**: charging checked again against FlySkyOS. Charge screen (radio off): the battery
+  voltage is read correctly now, so voltage and percent are shown and **"Battery full"** is
+  reached. The voltage for the "full" check is measured like FlySkyOS only while the charger IC is
+  off (3 s pause every 97 s), corrected like FlySkyOS. Charger control (pins, polarity, 97 s / 3 s
+  cycle, wireless current) was checked and is identical to FlySkyOS. Stick buttons, FRM301 and
+  everything else unchanged.
+- **MC 1.4**: stick buttons EXT3/EXT4 can be learned per button and position
+  (*Hardware → Stick buttons*). Fixes radios on which the buttons gave −100 % at rest and +100 %
+  for every press with MC 1.2/1.3. Without learning nothing changes. FRM301, charging, internal
+  module and Lua functions are unchanged. Can be flashed directly over MC 1.0 – 1.3; models and
+  settings are kept.
 - **MC 1.3**: the FRM301 now has its own driver (`afhds3_frm301.cpp`), same structure as in the
   pull request for EdgeTX `main`. Module detection is fully automatic (the **RF-Modul** setting
   is gone). **Telemetry type** (Multicast / Unicast/Telemetry) replaces **Two way**.
