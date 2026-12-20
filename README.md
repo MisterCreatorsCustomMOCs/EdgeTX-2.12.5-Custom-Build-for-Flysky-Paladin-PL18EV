@@ -2,7 +2,7 @@
 
 # EdgeTX 2.12.5 – FRM301 Support for Flysky Paladin PL18EV
 
-**Firmware MC 1.5** · based on EdgeTX 2.12.5 · made by **MisterCreators Custom MOCs** ([mistercreator.de](https://mistercreator.de))
+**Firmware MC 1.6** · based on EdgeTX 2.12.5 · made by **MisterCreators Custom MOCs** ([mistercreator.de](https://mistercreator.de))
 
 This package adds support for the **FlySky FRM301** RF module (the module that ships with the
 Paladin PL18EV) to EdgeTX 2.12.5. The FRM301 is used as an external **AFHDS3** module, just like
@@ -10,7 +10,7 @@ the FRM303. Binding, two-way telemetry, channel output and automatic reconnect a
 all work, and the receiver ID is stored in the model file.
 
 On top of that, the package fixes the 3-state stick buttons (EXT3/EXT4), brings a charging logic
-modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.5**.
+modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.6**.
 
 ![External RF set to AFHDS3 (screenshot from MC 1.2)](images/module_auto.png)
 
@@ -42,19 +42,20 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.5**.
   (4in1 multiprotocol module), selectable in the hardware settings, power switched by the
   firmware.
 - **New Lua functions:** `usbConnected()` and `getChargeState()`.
-- **Version page** shows *MC 1.5 (based on EdgeTX 2.12.5)*. Companion and the SD card check keep
+- **Version page** shows *MC 1.6 (based on EdgeTX 2.12.5)*. Companion and the SD card check keep
   working.
 
 ## Contents of this folder
 
 | File / folder | Description |
 |---------------|-------------|
-| `EdgeTX-2.12.5-PL18EV-MC1.5.bin` | Ready-to-flash firmware **MC 1.5** for the Paladin PL18EV, contains all patches below |
+| `EdgeTX-2.12.5-PL18EV-MC1.6.bin` | Ready-to-flash firmware **MC 1.6** for the Paladin PL18EV, contains all patches below |
 | `EdgeTX-2.12.5-PL18EV-MC1.4.bin`, `…MC1.3.bin`, `…MC1.2.bin` | Previous versions |
 | `patches/01-pl18ev-mc-custom.patch` | Base of the MC build: internal Crossfire on the Bluetooth port, Lua `usbConnected()` / `getChargeState()`, charge screen, version display |
 | `patches/02-pl18ev-frm301.patch` | **FRM301 support** as an external AFHDS3 module |
 | `patches/03-pl18ev-stickbuttons.patch` | Stick buttons EXT3/EXT4: rest 0 %, up +100 %, down −100 %, positions can be learned |
-| `patches/04-pl18ev-charging.patch` | Charging logic as in FlySkyOS (charge screen while the radio is off) |
+| `patches/04-pl18ev-charging.patch` | Charging logic as in FlySkyOS (charge screen while the radio is off), "full" from the rest voltage |
+| `patches/05-pl18-splash.patch` | MisterCreators splash screen built into the firmware (PL18 and PL18EV) |
 | `patches-main/` | FRM301, stick buttons, internal module and charging as separate commits for EdgeTX `main` (3.0), for the pull requests |
 
 ## Requirements
@@ -65,7 +66,7 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.5**.
 - A PC with **Chrome or Edge** (for EdgeTX Buddy) and a USB cable.
 - The battery fully charged.
 
-## Installation – flashing MC 1.5 with EdgeTX Buddy
+## Installation – flashing MC 1.6 with EdgeTX Buddy
 
 ### Before you start
 
@@ -86,7 +87,7 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.5**.
    radio now shows up as a DFU device (the display stays dark).
 5. Open **https://buddy.edgetx.org** in **Chrome or Edge**.
 6. Go to **Flash**. Instead of picking a version from the list, choose the **local firmware file**
-   (file upload) and select `EdgeTX-2.12.5-PL18EV-MC1.5.bin`.
+   (file upload) and select `EdgeTX-2.12.5-PL18EV-MC1.6.bin`.
 7. Click **Flash via USB**, pick the DFU device (**STM32 BOOTLOADER**) in the browser dialog and
    wait (about 2 minutes). **Don't unplug the cable while flashing.**
 8. When Buddy says it's done, unplug the USB cable and briefly press the lower hidden button
@@ -96,7 +97,7 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 1.5**.
 ![About EdgeTX page after flashing](images/version.png)
 
 Under *Radio Setup → About EdgeTX* (the **i** tab) you now see
-**"VERS: MC 1.5 (based on EdgeTX 2.12.5)"** and **"BUILD: MisterCreators Custom MOCs"**.
+**"VERS: MC 1.6 (based on EdgeTX 2.12.5)"** and **"BUILD: MisterCreators Custom MOCs"**.
 
 ### Alternative: EdgeTX bootloader (no PC driver needed)
 **WARNING:** this method is known to fail sometimes, and the radio then
@@ -109,9 +110,9 @@ Flashing with EdgeTX Buddy is therefore recommended!
    buttons**.
 4. In the bootloader choose **Write Firmware** and select the file.
 
-### Updating from MC 1.0 – MC 1.4
+### Updating from MC 1.0 – MC 1.5
 
-Simply flash MC 1.5 over it. Models and settings are kept, and the FRM301 doesn't need to be
+Simply flash MC 1.6 over it. Models and settings are kept, and the FRM301 doesn't need to be
 bound again.
 
 ### Going back
@@ -299,7 +300,7 @@ end
 | Receiver doesn't reconnect after a restart | Bind once more with MC 1.3 or newer, the receiver ID is then saved in the model. |
 | Stick buttons give odd values (e.g. −100 % at rest, +100 % for every press) | Learn them under *Hardware → Stick buttons* (see above) and remove `btn3p.lua` from the model. |
 | Storage warnings after a detour to FlySkyOS | Back up the SD card / internal storage and format it, then copy your files back. |
-| *About EdgeTX* doesn't show MC 1.5 | The flash didn't finish. Flash again and don't unplug the cable during flashing. |
+| *About EdgeTX* doesn't show MC 1.6 | The flash didn't finish. Flash again and don't unplug the cable during flashing. |
 
 Always test range and failsafe before flying or driving.
 
@@ -315,8 +316,9 @@ git apply ../patches/01-pl18ev-mc-custom.patch
 git apply ../patches/02-pl18ev-frm301.patch
 git apply ../patches/03-pl18ev-stickbuttons.patch
 git apply ../patches/04-pl18ev-charging.patch
+git apply ../patches/05-pl18-splash.patch
 mkdir build && cd build
-cmake -DPCB=PL18 -DPCBREV=PL18EV -DPL18EV_INTERNAL_CRSF=ON -DMC_VERSION=1.5 -DCMAKE_BUILD_TYPE=Release ..
+cmake -DPCB=PL18 -DPCBREV=PL18EV -DPL18EV_INTERNAL_CRSF=ON -DMC_VERSION=1.6 -DCMAKE_BUILD_TYPE=Release ..
 make firmware
 ```
 
@@ -390,13 +392,21 @@ Important: learn the buttons once (*System → Hardware → Stick buttons*) or c
 
 ### 04 – Charging logic (`pl18ev-charging.patch`)
 
-Modelled on FlySkyOS (Paladin EV firmware 1.0.9, charge task every 100 ms):
+Modelled on FlySkyOS (Paladin EV firmware 1.0.9, charger task every 100 ms). Checked again in MC 1.6 against a newer FlySkyOS (PL18): the charger task is identical.
 
 | File | Change |
-|------|--------|
-| `targets/pl18/battery_driver.cpp` | The charge pin (USB PB13, wireless PI10) only counts after 1 s at the same level. "Full" only when the pin reports end of charge **and** the battery voltage is at least 4.15 V. Like FlySkyOS, this voltage is only measured while the charger IC is switched off (no charger, or the 3 s pause): 1 s settling, then 5 samples averaged without min/max, taken from the raw ADC value and corrected with the FlySkyOS voltage curve (factory calibration value). Since MC 1.5 the charge screen reads the raw ADC value, because the filtered analog values are not updated before the radio has started (in MC 1.2–1.4 the voltage was 0 there, so "full" was never reached and no voltage was shown). Once "full", it stays full until the charger is unplugged. The charger chip is switched on for 97 s and off for 3 s (restarts the charge cycle, the pin is ignored during the pause). Only one charger is active at a time, USB has priority. The wireless charge current is raised after 240 s and lowered again 60 s after taking the radio off the charger. |
+|---|---|
+| `targets/pl18/battery_driver.cpp` | The charger chip is switched on for 97 s and off for 3 s (restarts the charge cycle). Only one charger is active at a time, USB has priority. The wireless charge current is raised after 240 s and lowered again 60 s after taking the radio off the charger. In every 3 s pause the battery voltage is measured without charge current (1 s settling, then 5 samples averaged without min/max, raw ADC value with the voltage calibration of the radio). **Since MC 1.6 "full" comes from this rest voltage:** full when it reaches the maximum battery voltage (*Radio setup → Battery range*, default 4.3 V) minus 20 mV in 2 pauses in a row, or when it is at least max − 100 mV and has not risen by more than 10 mV over 6 pauses (about 10 minutes, charger has finished). Once "full", it stays full until the charger is unplugged. The charge pin (USB PB13, wireless PI10) is no longer used for "full": on the PL18EV it doesn't report the end of charge reliably, so MC 1.5 never showed "full". |
 
-**Status:** still being tested. Feedback on how it behaves on the charging cable is welcome.
+**Status:** still being tested. Feedback on how it behaves on the charging cable is welcome. For tests there is the build option `MC_CHARGE_DIAG` (pins, rest voltage and counters on the charge screen).
+
+### 05 – Splash screen (`pl18-splash.patch`)
+
+| File | Change |
+|---|---|
+| `bitmaps/480x272/mc_splash.png` (new), `bitmaps/480x272/CMakeLists.txt` | MisterCreators splash (480 × 268), stored as RGB565 + LZ4 (about 34 KB of flash) |
+| `gui/colorlcd/startup_shutdown.cpp` | Shows the built-in splash full screen and centred on black instead of the EdgeTX logo. An own `IMAGES/splash.png` on the SD card still takes priority. |
+| `targets/pl18/CMakeLists.txt` | Option `MC_SPLASH` (default ON), works for PL18 and PL18EV |
 
 ## Tested with
 
@@ -415,7 +425,9 @@ show the settings **RF-Modul** and **Two way** from MC 1.2 (see *How to use → 
 
 ## Changelog
 
-- **MC 1.5**: charging checked again against FlySkyOS. Charge screen (radio off): the battery
+- **MC 1.6**: charging: "full" is now detected from the battery voltage in the 3 s charge pause (the charge pin of the PL18EV doesn't report the end of charge reliably). Compared again with a newer FlySkyOS (PL18): same charger logic. New: MisterCreators splash screen built into the firmware (also for the PL18).
+
+- **MC 1.6**: charging checked again against FlySkyOS. Charge screen (radio off): the battery
   voltage is read correctly now, so voltage and percent are shown and **"Battery full"** is
   reached. The voltage for the "full" check is measured like FlySkyOS only while the charger IC is
   off (3 s pause every 97 s), corrected like FlySkyOS. Charger control (pins, polarity, 97 s / 3 s
