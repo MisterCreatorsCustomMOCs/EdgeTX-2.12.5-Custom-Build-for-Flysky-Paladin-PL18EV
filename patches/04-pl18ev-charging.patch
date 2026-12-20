@@ -1,8 +1,8 @@
 diff --git a/radio/src/targets/pl18/battery_driver.cpp b/radio/src/targets/pl18/battery_driver.cpp
-index de6def4..dc599a0 100644
+index de6def4..526cc5c 100644
 --- a/radio/src/targets/pl18/battery_driver.cpp
 +++ b/radio/src/targets/pl18/battery_driver.cpp
-@@ -373,6 +373,283 @@ uint16_t get_wCharger_state(uint16_t state)
+@@ -373,6 +373,356 @@ uint16_t get_wCharger_state(uint16_t state)
    return state;
  }
  
@@ -123,6 +123,12 @@ index de6def4..dc599a0 100644
 +static uint8_t fsVoltCnt = 0;
 +static uint8_t fsSettle = 0;
 +static uint16_t fsVoltRest = 0;   // mV, corrected, charger off (0 = none yet)
++// MC 1.6: own "full" detection from the rest voltage in the 3 s pause
++static uint16_t mcRestMv = 0;     // mV, EdgeTX scale + calibration, last pause
++static bool mcRestNew = false;    // a rest measurement was taken in this pause
++static uint8_t mcFullHits = 0;    // pauses in a row at/above the full voltage
++static uint16_t mcPlateauRef = 0; // highest rest voltage of the plateau
++static uint8_t mcPlateauCnt = 0;  // pauses without a rise
 +static uint16_t fsWlOn = 0;
 +static uint16_t fsWlOff = 0;
 +static bool fsWlHigh = false;
@@ -173,6 +179,72 @@ index de6def4..dc599a0 100644
 +  return (sum - vmin - vmax) / 3;
 +}
 +
++// MC 1.6: battery voltage in mV on the EdgeTX scale (same value as on the
++// charge screen, incl. the voltage calibration of the radio), raw ADC
++static uint16_t mcVoltRaw[5];
++static uint16_t mcEdgeTxMilliVolt()
++{
++  if (adcGetMaxInputs(ADC_INPUT_VBAT) < 1) return 0;
++  uint32_t raw = getAnalogValue(adcGetInputOffset(ADC_INPUT_VBAT)) & 0xFFF;
++  return raw * (1000 + g_eeGeneral.txVoltageCalibration) * 10 / 1924;
++}
++
++static uint16_t mcTrimmedMean(const uint16_t* v)
++{
++  uint32_t sum = 0;
++  uint16_t vmin = 0xFFFF, vmax = 0;
++  for (uint8_t i = 0; i < 5; i++) {
++    sum += v[i];
++    if (v[i] < vmin) vmin = v[i];
++    if (v[i] > vmax) vmax = v[i];
++  }
++  return (sum - vmin - vmax) / 3;
++}
++
++// MC 1.6: "full" from the rest voltage, once per 3 s pause.
++// FlySkyOS needs the charge pin AND >= 4.15 V, but on the PL18EV the pin
++// does not report the charge end reliably (MC 1.5 never reached "full").
++// Full when:
++//  a) rest voltage >= max battery voltage (radio setting) - 20 mV in
++//     2 pauses in a row, or
++//  b) rest voltage >= max - 100 mV and it did not rise by more than 10 mV
++//     over 6 pauses (about 10 min): the charger has finished (CV end).
++static void mcEvalPause()
++{
++  if (!mcRestNew) return;
++  mcRestNew = false;
++  int vmax = (g_eeGeneral.vBatMax + 120) * 100;  // mV (setting in 0.1 V, -12 V offset)
++  if (mcRestMv + 20 >= vmax) {
++    if (mcFullHits < 255) mcFullHits++;
++  } else {
++    mcFullHits = 0;
++  }
++  if (mcRestMv + 100 >= vmax) {
++    if (mcRestMv > mcPlateauRef + 10) {
++      mcPlateauRef = mcRestMv;
++      mcPlateauCnt = 0;
++    } else if (mcPlateauCnt < 255) {
++      mcPlateauCnt++;
++    }
++  } else {
++    mcPlateauRef = mcRestMv;
++    mcPlateauCnt = 0;
++  }
++}
++
++static bool mcIsFull()
++{
++  return mcFullHits >= 2 || mcPlateauCnt >= 6;
++}
++
++static void mcFullReset()
++{
++  mcFullHits = 0;
++  mcPlateauRef = 0;
++  mcPlateauCnt = 0;
++  mcRestNew = false;
++}
++
 +static void fsStep()
 +{
 +  bool usb = uCharger.isChargerDetectionReady && uCharger.hasCharger;
@@ -190,9 +262,12 @@ index de6def4..dc599a0 100644
 +    fsSettle++;
 +  } else {
 +    fsVolt[fsVoltCnt++] = fsCorrectedMilliVolt(fsRawMilliVolt());
++    mcVoltRaw[fsVoltCnt - 1] = mcEdgeTxMilliVolt();
 +    if (fsVoltCnt >= 5) {
 +      fsVoltCnt = 0;
 +      fsVoltRest = fsTrimmedMean();
++      mcRestMv = mcTrimmedMean(mcVoltRaw);
++      if (usb || wl) mcRestNew = true;
 +    }
 +  }
 +
@@ -204,15 +279,13 @@ index de6def4..dc599a0 100644
 +
 +  if (!usb && !wl) {
 +    fsState = 0;
++    mcFullReset();
 +  } else {
-+    FsEnd& e = usb ? fsUsbEnd : fsWlEnd;
-+    if (e.ready) {
-+      if (e.full && fsVoltRest >= FS_FULL_VOLTAGE) {
-+        fsState = 2;
-+      } else if (fsState != 2) {
-+        fsState = 1;
-+      }
-+    }
++    // MC 1.6: the charge pin is only used for the diagnostics, "full" comes
++    // from the rest voltage (see mcEvalPause). Once full, it stays full
++    // until the charger is removed (like FlySkyOS).
++    if (fsRun) mcEvalPause();  // first step after a pause
++    if (fsState != 2) fsState = mcIsFull() ? 2 : 1;
 +  }
 +
 +  // enable cycle: 97 s on, 3 s off
@@ -286,7 +359,7 @@ index de6def4..dc599a0 100644
  uint16_t get_battery_charge_state()
  {
    uint16_t state = CHARGE_UNKNOWN;
-@@ -389,6 +666,8 @@ uint16_t get_battery_charge_state()
+@@ -389,6 +739,8 @@ uint16_t get_battery_charge_state()
    return state;
  }
  
@@ -295,7 +368,7 @@ index de6def4..dc599a0 100644
  bool isChargerActive()
  {
    mcRuntimeCharge = false;  // MC: avoid concurrent polling from per10ms()  
-@@ -430,7 +709,8 @@ void battery_charge_init()
+@@ -430,7 +782,8 @@ void battery_charge_init()
  #endif
  
    // USB charger state init
@@ -305,7 +378,7 @@ index de6def4..dc599a0 100644
    DISABLE_UCHARGER();
  #else
    ENABLE_UCHARGER();
-@@ -450,8 +730,13 @@ void battery_charge_init()
+@@ -450,8 +803,13 @@ void battery_charge_init()
  #endif  // defined(WCHARGER_I_CONTROL_GPIO)
  
    // Wireless charger state init
@@ -319,7 +392,7 @@ index de6def4..dc599a0 100644
    wCharger.hasCharger = IS_WCHARGER_ACTIVE();
    wCharger.isChargerDetectionReady = false;
    wCharger.stableSamplingCount = 0;
-@@ -492,6 +777,9 @@ static void mcStoreBattSettings()
+@@ -492,6 +850,9 @@ static void mcStoreBattSettings()
  // when the SD card is read)
  void mcLoadBattSettings()
  {
@@ -329,7 +402,7 @@ index de6def4..dc599a0 100644
    __HAL_RCC_PWR_CLK_ENABLE();
    HAL_PWR_EnableBkUpAccess();
    uint32_t v = MC_BKP_REG;
-@@ -515,7 +803,14 @@ static void mcUpdateLevel(uint16_t chargeState)
+@@ -515,7 +876,14 @@ static void mcUpdateLevel(uint16_t chargeState)
    uint32_t sum = 0;
    for (int i = 0; i < 4; i++) {
      adcRead();
@@ -344,3 +417,26 @@ index de6def4..dc599a0 100644
    }
    mcVolt = sum / 4;
  
+@@ -673,7 +1041,7 @@ void drawChargingInfo(uint16_t chargeState) {
+ #if defined(MC_CHARGE_DIAG)
+   {
+     char pins[96];
+-    char buf[200];
++    char buf[280];
+     mcPinString(pins, sizeof(pins));
+ #if defined(WIRELESS_CHARGER)
+     snprintf(buf, sizeof(buf), "%s\nUSB h%d r%d e%d c%d | QI h%d r%d e%d c%d -> %s  END-W:%lu\nTouch:%lu INT:%lu(%d) Trim:%lu Pwr:%lu %s",
+@@ -688,6 +1056,13 @@ void drawChargingInfo(uint16_t chargeState) {
+              pins,
+              uCharger.hasCharger, uCharger.isChargerDetectionReady, uCharger.isChargeEnd, uCharger.isChargingDetectionReady,
+              mcStateNames[chargeState & 3], (unsigned long)mcDiagTouchCount, (unsigned long)mcDiagPowerCount);
++#endif
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++    {
++      size_t l = strlen(buf);
++      snprintf(buf + l, sizeof(buf) - l, "\nRest %u mV (FS %u) Full %u/2 Plat %u/6 Run %d",
++               mcRestMv, fsVoltRest, mcFullHits, mcPlateauCnt, fsRun);
++    }
+ #endif
+     diagText->setText(buf);
+   }

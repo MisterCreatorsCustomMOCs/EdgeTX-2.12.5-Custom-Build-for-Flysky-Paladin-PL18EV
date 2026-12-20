@@ -1,0 +1,8 @@
+{
+ "id": "edgetx-pl18ev", "name": "EdgeTX PL18EV (MC)", "version": "MC1.6",
+ "radio": "pl18ev",
+ "note": "Liegt in /FIRMWARE - im EdgeTX-Bootloader flashen.",
+ "files": [
+  {"src": "EdgeTX-2.12.5-Custom-Build-for-Flysky-Paladin-PL18EV/EdgeTX-2.12.5-PL18EV-MC*.bin", "dst": "/FIRMWARE/", "exclude": ["*-diag.bin"], "latest": true}
+ ]
+}
