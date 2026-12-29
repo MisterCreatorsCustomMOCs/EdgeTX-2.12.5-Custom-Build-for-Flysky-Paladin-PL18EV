@@ -1,8 +1,8 @@
 diff --git a/radio/src/targets/pl18/battery_driver.cpp b/radio/src/targets/pl18/battery_driver.cpp
-index de6def4..526cc5c 100644
+index de6def4..a08498c 100644
 --- a/radio/src/targets/pl18/battery_driver.cpp
 +++ b/radio/src/targets/pl18/battery_driver.cpp
-@@ -373,6 +373,356 @@ uint16_t get_wCharger_state(uint16_t state)
+@@ -373,6 +373,468 @@ uint16_t get_wCharger_state(uint16_t state)
    return state;
  }
  
@@ -40,15 +40,107 @@ index de6def4..526cc5c 100644
 +#define FS_DEBOUNCE         10    // 1 s
 +#define FS_RUN_STEPS        970   // 97 s charger on
 +#define FS_PAUSE_STEPS      30    // 3 s charger off
++#define MC_FULL_MIN_MV      4200  // MC 1.9: below this never "full" (weak USB ports)
++#define MC_PLATEAU_PAUSES   12    // MC 1.9: about 20 min without a rise
++#define MC_NO_CURRENT_MV    15    // MC 1.8: charge voltage - rest voltage below this = no current
 +#define FS_FULL_VOLTAGE     4150  // 4.15 V (mV, FlySkyOS corrected)
 +#define FS_WL_HIGH_STEPS    2400  // 240 s
 +#define FS_WL_LOW_STEPS     600   // 60 s
 +
 +// raw battery voltage in mV like FlySkyOS, straight from the ADC
++// MC 1.7: battery ADC value (12 bit).
++// On the charge screen (radio off) the EdgeTX ADC driver (DMA + IRQ, oversampling)
++// delivered no values (voltage 0 -> "full" was never reached in MC 1.5/1.6).
++// There ADC1 is read directly by polling: PC.05 = ADC1_IN15, single
++// conversion, 480 cycles sampling time, 8 samples averaged. After the charge
++// screen all ADCs are reset (mcAdcRelease) and EdgeTX initialises them again.
++// While the radio runs, the values of the mixer task are used.
++static uint16_t mcLastRaw = 0;
++static bool mcPolledAdc = false;
++
++static uint16_t mcPolledChannel(uint8_t ch)
++{
++  RCC->AHB1ENR |= RCC_AHB1ENR_GPIOCEN;
++  RCC->APB2ENR |= RCC_APB2ENR_ADC1EN;
++  __DSB();
++  GPIOC->MODER |= (3UL << (5 * 2));           // PC.05 analog
++  GPIOC->PUPDR &= ~(3UL << (5 * 2));
++  if (!mcPolledAdc) {
++    mcPolledAdc = true;
++    ADC1->CR2 = 0;                             // off, no DMA
++    ADC1->CR1 = 0;                             // 12 bit, no scan, no IRQ
++    // PCLK2 / 4, internal reference on (for the VREFINT check)
++    ADC->CCR = (ADC->CCR & ~ADC_CCR_ADCPRE) | ADC_CCR_ADCPRE_0 | ADC_CCR_TSVREFE;
++    ADC1->SQR1 = 0;                            // 1 conversion
++    // 480 cycles sampling time for channel 15 (VBAT divider) and 17 (VREFINT)
++    ADC1->SMPR1 = (ADC1->SMPR1 & ~((7UL << 15) | (7UL << 21))) | (7UL << 15) | (7UL << 21);
++    ADC1->CR2 = ADC_CR2_ADON;
++    delay_us(20);
++  }
++  ADC1->SQR3 = ch;
++  uint32_t sum = 0;
++  uint8_t n = 0;
++  for (uint8_t i = 0; i < 8; i++) {
++    ADC1->SR = 0;
++    ADC1->CR2 |= ADC_CR2_SWSTART;
++    uint32_t t0 = timersGetUsTick();
++    while (!(ADC1->SR & ADC_SR_EOC)) {
++      if ((uint32_t)(timersGetUsTick() - t0) > 200) break;
++    }
++    if (ADC1->SR & ADC_SR_EOC) {
++      sum += ADC1->DR & 0xFFF;
++      n++;
++    }
++  }
++  return n ? sum / n : 0;
++}
++
++static uint16_t mcPolledVbat() { return mcPolledChannel(15); }
++
++#if defined(MC_CHARGE_DIAG)
++// MC 1.9 diag: supply voltage of the ADC from the internal reference
++// (VREFINT, factory value VREFINT_CAL measured at 3.3 V), in mV
++#define MC_VREFINT_CAL (*(const uint16_t*)0x1FFF7A2AUL)
++static uint16_t mcVddaMv = 0;
++static void mcMeasureVdda()
++{
++  if (mcRuntimeCharge) return;  // only on the charge screen (polled ADC)
++  uint16_t vref = mcPolledChannel(17);
++  uint16_t cal = MC_VREFINT_CAL;
++  if (vref > 0 && cal > 1000 && cal < 2000)
++    mcVddaMv = (uint32_t)3300 * cal / vref;
++  else
++    mcVddaMv = 0;
++}
++#endif
++
++// after the charge screen: reset all ADCs, EdgeTX initialises them again
++void mcAdcRelease()
++{
++  if (mcPolledAdc) {
++    mcPolledAdc = false;
++    ADC1->CR2 = 0;
++    RCC->APB2RSTR |= RCC_APB2RSTR_ADCRST;
++    RCC->APB2RSTR &= ~RCC_APB2RSTR_ADCRST;
++  }
++}
++
++static uint16_t mcVbatRaw()
++{
++  uint16_t raw;
++  if (!mcRuntimeCharge) {
++    raw = mcPolledVbat();
++  } else {
++    if (adcGetMaxInputs(ADC_INPUT_VBAT) < 1) return 0;
++    raw = getAnalogValue(adcGetInputOffset(ADC_INPUT_VBAT)) & 0xFFF;
++  }
++  mcLastRaw = raw;
++  return raw;
++}
++
 +static uint16_t fsRawMilliVolt()
 +{
-+  if (adcGetMaxInputs(ADC_INPUT_VBAT) < 1) return 0;
-+  uint32_t raw = getAnalogValue(adcGetInputOffset(ADC_INPUT_VBAT)) & 0xFFF;
++  uint32_t raw = mcVbatRaw();
 +  return raw * 468600UL / 90090UL;
 +}
 +
@@ -129,6 +221,8 @@ index de6def4..526cc5c 100644
 +static uint8_t mcFullHits = 0;    // pauses in a row at/above the full voltage
 +static uint16_t mcPlateauRef = 0; // highest rest voltage of the plateau
 +static uint8_t mcPlateauCnt = 0;  // pauses without a rise
++static uint16_t mcRunMv = 0;      // mV while the charger is on (smoothed)
++static uint8_t mcNoCurHits = 0;   // pauses in a row without charge current
 +static uint16_t fsWlOn = 0;
 +static uint16_t fsWlOff = 0;
 +static bool fsWlHigh = false;
@@ -184,8 +278,7 @@ index de6def4..526cc5c 100644
 +static uint16_t mcVoltRaw[5];
 +static uint16_t mcEdgeTxMilliVolt()
 +{
-+  if (adcGetMaxInputs(ADC_INPUT_VBAT) < 1) return 0;
-+  uint32_t raw = getAnalogValue(adcGetInputOffset(ADC_INPUT_VBAT)) & 0xFFF;
++  uint32_t raw = mcLastRaw;  // read just before in fsRawMilliVolt()
 +  return raw * (1000 + g_eeGeneral.txVoltageCalibration) * 10 / 1924;
 +}
 +
@@ -214,12 +307,26 @@ index de6def4..526cc5c 100644
 +  if (!mcRestNew) return;
 +  mcRestNew = false;
 +  int vmax = (g_eeGeneral.vBatMax + 120) * 100;  // mV (setting in 0.1 V, -12 V offset)
++
++  // a) rest voltage at the max battery voltage (radio setting) - 20 mV
 +  if (mcRestMv + 20 >= vmax) {
 +    if (mcFullHits < 255) mcFullHits++;
 +  } else {
 +    mcFullHits = 0;
 +  }
-+  if (mcRestMv + 100 >= vmax) {
++
++  // b) MC 1.8: no charge current any more: the voltage with the charger on
++  //    is (almost) the same as without (no voltage drop when switching off).
++  //    The charger chip of the Paladin ends at about 4.15 V, not at the
++  //    LiHV 4.35 V, so a) alone is never reached.
++  if (mcRunMv && mcRestMv >= MC_FULL_MIN_MV && mcRunMv < mcRestMv + MC_NO_CURRENT_MV) {
++    if (mcNoCurHits < 255) mcNoCurHits++;
++  } else {
++    mcNoCurHits = 0;
++  }
++
++  // c) rest voltage did not rise by more than 10 mV over 12 pauses (~20 min)
++  if (mcRestMv >= MC_FULL_MIN_MV) {
 +    if (mcRestMv > mcPlateauRef + 10) {
 +      mcPlateauRef = mcRestMv;
 +      mcPlateauCnt = 0;
@@ -234,14 +341,16 @@ index de6def4..526cc5c 100644
 +
 +static bool mcIsFull()
 +{
-+  return mcFullHits >= 2 || mcPlateauCnt >= 6;
++  return mcFullHits >= 2 || mcNoCurHits >= 3 || mcPlateauCnt >= MC_PLATEAU_PAUSES;
 +}
 +
 +static void mcFullReset()
 +{
 +  mcFullHits = 0;
++  mcNoCurHits = 0;
 +  mcPlateauRef = 0;
 +  mcPlateauCnt = 0;
++  mcRunMv = 0;
 +  mcRestNew = false;
 +}
 +
@@ -254,10 +363,13 @@ index de6def4..526cc5c 100644
 +  // (no charger, or the 3 s pause), 1 s settling, then 5 samples
 +  // (on the charge screen the ADC is read here; while the radio runs the
 +  // mixer task keeps the raw values up to date)
-+  if (!mcRuntimeCharge && fsAdcReady) adcRead();
 +  if ((usb || wl) && fsRun) {
 +    fsSettle = 0;
 +    fsVoltCnt = 0;
++    // MC 1.8: battery voltage while the charger is on (smoothed)
++    fsRawMilliVolt();
++    uint16_t mv = mcEdgeTxMilliVolt();
++    mcRunMv = mcRunMv ? (uint16_t)(((uint32_t)mcRunMv * 7 + mv) / 8) : mv;
 +  } else if (fsSettle < FS_DEBOUNCE) {
 +    fsSettle++;
 +  } else {
@@ -359,7 +471,7 @@ index de6def4..526cc5c 100644
  uint16_t get_battery_charge_state()
  {
    uint16_t state = CHARGE_UNKNOWN;
-@@ -389,6 +739,8 @@ uint16_t get_battery_charge_state()
+@@ -389,6 +851,8 @@ uint16_t get_battery_charge_state()
    return state;
  }
  
@@ -368,7 +480,7 @@ index de6def4..526cc5c 100644
  bool isChargerActive()
  {
    mcRuntimeCharge = false;  // MC: avoid concurrent polling from per10ms()  
-@@ -430,7 +782,8 @@ void battery_charge_init()
+@@ -430,7 +894,8 @@ void battery_charge_init()
  #endif
  
    // USB charger state init
@@ -378,7 +490,7 @@ index de6def4..526cc5c 100644
    DISABLE_UCHARGER();
  #else
    ENABLE_UCHARGER();
-@@ -450,8 +803,13 @@ void battery_charge_init()
+@@ -450,8 +915,13 @@ void battery_charge_init()
  #endif  // defined(WCHARGER_I_CONTROL_GPIO)
  
    // Wireless charger state init
@@ -392,7 +504,7 @@ index de6def4..526cc5c 100644
    wCharger.hasCharger = IS_WCHARGER_ACTIVE();
    wCharger.isChargerDetectionReady = false;
    wCharger.stableSamplingCount = 0;
-@@ -492,6 +850,9 @@ static void mcStoreBattSettings()
+@@ -492,6 +962,9 @@ static void mcStoreBattSettings()
  // when the SD card is read)
  void mcLoadBattSettings()
  {
@@ -402,22 +514,26 @@ index de6def4..526cc5c 100644
    __HAL_RCC_PWR_CLK_ENABLE();
    HAL_PWR_EnableBkUpAccess();
    uint32_t v = MC_BKP_REG;
-@@ -515,7 +876,14 @@ static void mcUpdateLevel(uint16_t chargeState)
+@@ -513,11 +986,18 @@ static int mcPct = -1;       // -1 = unknown
+ static void mcUpdateLevel(uint16_t chargeState)
+ {
    uint32_t sum = 0;
++#if defined(RADIO_PL18EV)
++  // MC 1.7: own battery ADC read (works on the charge screen too),
++  // EdgeTX scale incl. the voltage calibration of the radio
++  sum = (uint32_t)mcVbatRaw() * (1000 + g_eeGeneral.txVoltageCalibration) / 1924;
++  mcVolt = sum;
++#else
    for (int i = 0; i < 4; i++) {
      adcRead();
-+#if defined(RADIO_PL18EV)
-+    // MC 1.5: raw ADC, the filtered values are not updated on the charge
-+    // screen (EdgeTX scale incl. the voltage calibration of the radio)
-+    sum += (uint32_t)(getAnalogValue(adcGetInputOffset(ADC_INPUT_VBAT)) & 0xFFF) *
-+           (1000 + g_eeGeneral.txVoltageCalibration) / 1924;
-+#else
      sum += getBatteryVoltage();
-+#endif
    }
    mcVolt = sum / 4;
++#endif
  
-@@ -673,7 +1041,7 @@ void drawChargingInfo(uint16_t chargeState) {
+   int vmin = (g_eeGeneral.vBatMin + 90) * 10;
+   int vmax = (g_eeGeneral.vBatMax + 120) * 10;
+@@ -673,21 +1153,43 @@ void drawChargingInfo(uint16_t chargeState) {
  #if defined(MC_CHARGE_DIAG)
    {
      char pins[96];
@@ -425,8 +541,35 @@ index de6def4..526cc5c 100644
 +    char buf[280];
      mcPinString(pins, sizeof(pins));
  #if defined(WIRELESS_CHARGER)
-     snprintf(buf, sizeof(buf), "%s\nUSB h%d r%d e%d c%d | QI h%d r%d e%d c%d -> %s  END-W:%lu\nTouch:%lu INT:%lu(%d) Trim:%lu Pwr:%lu %s",
-@@ -688,6 +1056,13 @@ void drawChargingInfo(uint16_t chargeState) {
+-    snprintf(buf, sizeof(buf), "%s\nUSB h%d r%d e%d c%d | QI h%d r%d e%d c%d -> %s  END-W:%lu\nTouch:%lu INT:%lu(%d) Trim:%lu Pwr:%lu %s",
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++    // MC 1.9: battery voltage three ways (mV):
++    //  Roh  = ADC value x 3.3 V x 142/22 (nominal, without any calibration)
++    //  Ref  = same, but with the real ADC supply voltage from VREFINT
++    //  Kal  = EdgeTX scale incl. the battery calibration of the radio
++    mcMeasureVdda();
++    uint32_t raw = mcLastRaw;
++    uint32_t vRoh = raw * 3300UL * 142 / (22UL * 4095);
++    uint32_t vRef = mcVddaMv ? raw * mcVddaMv * 142 / (22UL * 4095) : 0;
++    uint32_t vKal = raw * (1000 + g_eeGeneral.txVoltageCalibration) * 10 / 1924;
++    snprintf(buf, sizeof(buf), "%s\nVDDA %u  Roh %lu  Ref %lu  Kal %lu (%d) -> %s",
++             pins, mcVddaMv, (unsigned long)vRoh, (unsigned long)vRef,
++             (unsigned long)vKal, g_eeGeneral.txVoltageCalibration,
++             mcStateNames[chargeState & 3]);
++#else
++    snprintf(buf, sizeof(buf), "%s\nUSB h%d r%d | QI h%d r%d -> %s  END-W:%lu",
+              pins,
+-             uCharger.hasCharger, uCharger.isChargerDetectionReady, uCharger.isChargeEnd, uCharger.isChargingDetectionReady,
+-             wCharger.hasCharger, wCharger.isChargerDetectionReady, wCharger.isChargeEnd, wCharger.isChargingDetectionReady,
+-             mcStateNames[chargeState & 3], (unsigned long)mcDiagEndToggles, (unsigned long)mcDiagTouchCount,
+-             (unsigned long)mcDiagTouchIntCount, gpio_read(TOUCH_INT_GPIO) ? 1 : 0,
+-             (unsigned long)mcDiagTrimCount, (unsigned long)mcDiagPowerCount, boardTouchType);
++             uCharger.hasCharger, uCharger.isChargerDetectionReady,
++             wCharger.hasCharger, wCharger.isChargerDetectionReady,
++             mcStateNames[chargeState & 3], (unsigned long)mcDiagEndToggles);
++#endif
+ #else
+     snprintf(buf, sizeof(buf), "%s\nUSB h%d r%d e%d c%d -> %s\nTouch:%lu  Power:%lu",
               pins,
               uCharger.hasCharger, uCharger.isChargerDetectionReady, uCharger.isChargeEnd, uCharger.isChargingDetectionReady,
               mcStateNames[chargeState & 3], (unsigned long)mcDiagTouchCount, (unsigned long)mcDiagPowerCount);
@@ -434,9 +577,48 @@ index de6def4..526cc5c 100644
 +#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
 +    {
 +      size_t l = strlen(buf);
-+      snprintf(buf + l, sizeof(buf) - l, "\nRest %u mV (FS %u) Full %u/2 Plat %u/6 Run %d",
-+               mcRestMv, fsVoltRest, mcFullHits, mcPlateauCnt, fsRun);
++      snprintf(buf + l, sizeof(buf) - l, "\nADC %u Lade %u Rest %u Max %d  F %u/2 I0 %u/3 P %u/12 Run %d",
++               mcLastRaw, mcRunMv, mcRestMv, (g_eeGeneral.vBatMax + 120) * 100,
++               mcFullHits, mcNoCurHits, mcPlateauCnt, fsRun);
 +    }
  #endif
      diagText->setText(buf);
    }
+@@ -705,6 +1207,9 @@ void drawChargingInfo(uint16_t chargeState) {
+ 
+ void battery_charge_end()
+ {
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++  mcAdcRelease();
++#endif
+   if (chargeWindow) {
+     chargeWindow->clear();
+     delete chargeWindow;
+diff --git a/radio/src/targets/pl18/battery_driver.h b/radio/src/targets/pl18/battery_driver.h
+index edbb8ca..8a4a70b 100644
+--- a/radio/src/targets/pl18/battery_driver.h
++++ b/radio/src/targets/pl18/battery_driver.h
+@@ -54,6 +54,9 @@ extern uint16_t get_battery_charge_state();
+ extern uint16_t getBatteryVoltage();   // returns current battery voltage in 10mV steps
+ extern bool isChargerActive();
+ extern void battery_charge_end();
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++extern void mcAdcRelease();
++#endif
+ 
+ // MisterCreators: charge state while the radio is running
+ extern void mcChargeRuntimeStart();
+diff --git a/radio/src/targets/pl18/board.cpp b/radio/src/targets/pl18/board.cpp
+index 9aaedcd..d374748 100644
+--- a/radio/src/targets/pl18/board.cpp
++++ b/radio/src/targets/pl18/board.cpp
+@@ -333,6 +333,9 @@ void boardInit()
+ 
+   audioInit();
+   monitorInit();
++#if defined(RADIO_PL18EV) && defined(MC_CUSTOM_BUILD)
++  mcAdcRelease();  // MC 1.7: undo the polled battery read of the charge screen
++#endif
+   adcInit(&_adc_driver);
+   hapticInit();
+ 

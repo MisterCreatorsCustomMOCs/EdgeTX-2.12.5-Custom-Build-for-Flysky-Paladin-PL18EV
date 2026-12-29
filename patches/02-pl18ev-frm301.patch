@@ -57,13 +57,24 @@ index e310c6d..496ab81 100644
    header->setTitle2(title);
  
 diff --git a/radio/src/gui/colorlcd/module/afhds3_settings.cpp b/radio/src/gui/colorlcd/module/afhds3_settings.cpp
-index a4bb68b..851b135 100644
+index a4bb68b..b2e26f4 100644
 --- a/radio/src/gui/colorlcd/module/afhds3_settings.cpp
 +++ b/radio/src/gui/colorlcd/module/afhds3_settings.cpp
-@@ -92,6 +92,16 @@ AFHDS3Settings::AFHDS3Settings(Window* parent, const FlexGridLayout& g,
+@@ -92,6 +92,27 @@ AFHDS3Settings::AFHDS3Settings(Window* parent, const FlexGridLayout& g,
      return 0;
    });
  
++  // MC: receivers that work with the selected RF mode, like the FlySky
++  // firmware shows them when the mode is selected: the Classic modes only
++  // work with Classic receivers, the Routine modes only with Enhanced ones
++  afhds3RxLine = line = newLine(grid);
++  new StaticText(line, rect_t{}, STR_RECEIVER);
++  new DynamicText(line, rect_t{}, [=] {
++    return std::string(md->afhds3.phyMode < afhds3::ROUTINE_FLCR1_18CH
++                           ? "Classic: FTr10/FTr4/FTr16S/FGr4/FGr4S/FGr4P"
++                           : "Enhanced: FGr12B/FGr8B... (no FTr/FGr4)");
++  });
++
 +  if (moduleIdx == EXTERNAL_MODULE) {
 +    // FRM301: one way / two way (the FRM303 reports it in its config)
 +    afhds3TelemetryLine = line = newLine(grid);
@@ -77,18 +88,20 @@ index a4bb68b..851b135 100644
    bool hasPowerOption = false;
    int maxPower;
    if (moduleIdx == INTERNAL_MODULE) {    
-@@ -127,6 +137,7 @@ AFHDS3Settings::AFHDS3Settings(Window* parent, const FlexGridLayout& g,
+@@ -127,6 +148,8 @@ AFHDS3Settings::AFHDS3Settings(Window* parent, const FlexGridLayout& g,
  
  void AFHDS3Settings::hideAFHDS3Options()
  {
 +  if (afhds3TelemetryLine) afhds3TelemetryLine->hide();
++  if (afhds3RxLine) afhds3RxLine->hide();
    afhds3StatusLabel->hide();
    afhds3StatusText->hide();
    afhds3TypeLabel->hide();
-@@ -139,6 +150,12 @@ void AFHDS3Settings::showAFHDS3Options()
+@@ -139,6 +162,13 @@ void AFHDS3Settings::showAFHDS3Options()
    afhds3StatusText->show();
    afhds3TypeLabel->show();
    afhds3TypeForm->show();
++  if (afhds3RxLine) afhds3RxLine->show();
 +  if (afhds3TelemetryLine) {
 +    if (afhds3::isFRM301(moduleIdx))
 +      afhds3TelemetryLine->show();
@@ -99,14 +112,15 @@ index a4bb68b..851b135 100644
    afhds3Emi->update();
    if (moduleIdx == EXTERNAL_MODULE) {
 diff --git a/radio/src/gui/colorlcd/module/afhds3_settings.h b/radio/src/gui/colorlcd/module/afhds3_settings.h
-index 9d2c204..a9801bf 100644
+index 9d2c204..45917ef 100644
 --- a/radio/src/gui/colorlcd/module/afhds3_settings.h
 +++ b/radio/src/gui/colorlcd/module/afhds3_settings.h
-@@ -41,6 +41,7 @@ class AFHDS3Settings : public Window, public ModuleOptions
+@@ -41,6 +41,8 @@ class AFHDS3Settings : public Window, public ModuleOptions
    Choice *afhds3PhyMode = nullptr;
    Choice *afhds3Emi = nullptr;
    Choice *afhds3RfPower = nullptr;
 +  Window* afhds3TelemetryLine = nullptr;  // FRM301 only
++  Window* afhds3RxLine = nullptr;         // compatible receivers
    void hideAFHDS3Options();
    void showAFHDS3Options();
  
@@ -672,10 +686,10 @@ index c8ddda2..71c811e 100644
  };
 diff --git a/radio/src/pulses/afhds3_frm301.cpp b/radio/src/pulses/afhds3_frm301.cpp
 new file mode 100644
-index 0000000..41ab243
+index 0000000..f73cb33
 --- /dev/null
 +++ b/radio/src/pulses/afhds3_frm301.cpp
-@@ -0,0 +1,726 @@
+@@ -0,0 +1,764 @@
 +/*
 + * Copyright (C) EdgeTX
 + *
@@ -770,6 +784,25 @@ index 0000000..41ab243
 +  0x00, 0x0a, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +};
 +
++// default receiver block of the Routine modes, from the default model of
++// the FlySky firmware (it keeps one block for Classic and one for Routine)
++static const uint8_t defaultBlockRoutine[168] = {
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x0d, 0x00, 0x03, 0x1e, 0x19, 0x00,
++  0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
++  0x00, 0xe6, 0x00, 0x04, 0x00, 0x21, 0x00, 0x15, 0x00, 0x13, 0x00, 0x0e,
++  0x00, 0x0d, 0x00, 0x0c, 0x00, 0x24, 0x00, 0x01, 0x00, 0x18, 0x00, 0x19,
++  0x00, 0x03, 0x00, 0x25, 0x00, 0x08, 0x00, 0x14, 0x00, 0x1d, 0x00, 0x05,
++  0x00, 0x22, 0x00, 0x16, 0x00, 0x14, 0x00, 0x0f, 0x00, 0x10, 0x00, 0x12,
++  0x00, 0x27, 0x00, 0x02, 0x00, 0x1a, 0x00, 0x1b, 0x00, 0x11, 0x00, 0x26,
++  0x00, 0x0b, 0x00, 0x19, 0x00, 0x07, 0x00, 0x40, 0x00, 0x01, 0x00, 0x00,
++  0x00, 0x02, 0x03, 0x70, 0x04, 0x10, 0x00, 0x00, 0x30, 0x08, 0xc7, 0x00,
++  0x00, 0x0a, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
 +static const char* const stateText[] = {
 +  "Not ready", "Not ready", "Binding", "Disconnected", "Connected", "Standby",
 +};
@@ -832,6 +865,7 @@ index 0000000..41ab243
 +  standbyQuery = false;
 +
 +  rxBlockValid = false;
++  rxBlockRoutine = false;
 +  rxBlockNew = false;
 +  rxBlockSave = false;
 +  optionsSave = false;
@@ -952,8 +986,8 @@ index 0000000..41ab243
 +    put32(0);                                    // synchronised PWM
 +    if (v1) {
 +      for (uint8_t i = 0; i < 4; i++) put8(cfg.v1.NewPortTypes[i]);
-+      put8(0);
-+      put8(0);
++      put8(1);  // same flag as the last byte of the Classic layout
++      put8(0);  // DS channel settings (R.18CH-DS only)
 +      put8(0);
 +    } else {
 +      put8(0);    // analog output PWM
@@ -989,9 +1023,11 @@ index 0000000..41ab243
 +  } else if (part == 3) {
 +    put8(3);
 +    uint8_t* blk = out + n;
-+    memcpy(blk, defaultBlock, sizeof(defaultBlock));
-+    // receiver block the module sent after binding
-+    if (rxBlockValid && !bindStep) memcpy(blk, rxBlock, sizeof(rxBlock));
++    memcpy(blk, v1 ? defaultBlockRoutine : defaultBlock, sizeof(defaultBlock));
++    // receiver block the module sent after binding, only if it was bound in
++    // the same kind of mode (Classic and Routine use different blocks)
++    if (rxBlockValid && !bindStep && rxBlockRoutine == v1)
++      memcpy(blk, rxBlock, sizeof(rxBlock));
 +    n += sizeof(defaultBlock);
 +    // fields set from the model
 +    blk[0x44] = md->afhds3.telemetry ? 3 : 0;  // 3 = two way, 0 = one way
@@ -1007,6 +1043,11 @@ index 0000000..41ab243
 +                                  : phy == ROUTINE_FLCR6_8CH ? 2
 +                                                             : 0];
 +      for (uint8_t i = 0; i < 11; i++) blk[0x92 + i] = c[i];
++      // Routine-only fields, set like the FlySky firmware does with the
++      // default settings of the mode (0 in one way)
++      blk[0x9f] = md->afhds3.telemetry ? 1 : 0;
++      blk[0xa4] = 0;
++      blk[0xa5] = 0;
 +    }
 +  }
 +  return n;
@@ -1109,6 +1150,7 @@ index 0000000..41ab243
 +    if (!md->afhds3.telemetry || (rxId != 0 && rxId != 0xFFFFFFFF)) {
 +      memcpy(rxBlock, blk, sizeof(rxBlock));
 +      rxBlockValid = true;
++      rxBlockRoutine = md->afhds3.phyMode >= ROUTINE_FLCR1_18CH;
 +      rxBlockSave = true;
 +      if (bindStep) rxBlockNew = true;
 +    }
@@ -1338,9 +1380,12 @@ index 0000000..41ab243
 +
 +// MC 2.12.5: stored in ModelData.frm301Rx / frm301Cfg (hex strings), the
 +// upstream version uses the user data of the model (EdgeTX 3.0)
-+static void hexEncode(char* dst, size_t dstLen, const uint8_t* src, size_t n)
++// upper case hex: Classic receiver block (and all other data), lower case:
++// receiver block bound in a Routine mode
++static void hexEncode(char* dst, size_t dstLen, const uint8_t* src, size_t n,
++                      bool lower = false)
 +{
-+  static const char hx[] = "0123456789ABCDEF";
++  const char* hx = lower ? "0123456789abcdef" : "0123456789ABCDEF";
 +  size_t k = 0;
 +  for (size_t i = 0; i < n && k + 2 < dstLen; i++) {
 +    dst[k++] = hx[src[i] >> 4];
@@ -1376,6 +1421,13 @@ index 0000000..41ab243
 +  if (hexDecode(tmp, sizeof(tmp), g_model.frm301Rx, sizeof(g_model.frm301Rx))) {
 +    memcpy(rxBlock, tmp, sizeof(rxBlock));
 +    rxBlockValid = true;
++    rxBlockRoutine = false;
++    for (const char* c = g_model.frm301Rx; *c; c++) {
++      if (*c >= 'a' && *c <= 'f') {
++        rxBlockRoutine = true;
++        break;
++      }
++    }
 +  }
 +  // options: only if they match the PHY version
 +  uint8_t c[FRM301_CFG_LEN];
@@ -1390,7 +1442,7 @@ index 0000000..41ab243
 +  if (rxBlockSave) {
 +    rxBlockSave = false;
 +    hexEncode(g_model.frm301Rx, sizeof(g_model.frm301Rx), rxBlock,
-+              sizeof(rxBlock));
++              sizeof(rxBlock), rxBlockRoutine);
 +    storageDirty(EE_MODEL);
 +  }
 +  if (optionsSave) {
@@ -1404,10 +1456,10 @@ index 0000000..41ab243
 +}  // namespace afhds3
 diff --git a/radio/src/pulses/afhds3_frm301.h b/radio/src/pulses/afhds3_frm301.h
 new file mode 100644
-index 0000000..e22dcac
+index 0000000..af5283e
 --- /dev/null
 +++ b/radio/src/pulses/afhds3_frm301.h
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,177 @@
 +/*
 + * Copyright (C) EdgeTX
 + *
@@ -1577,6 +1629,7 @@ index 0000000..e22dcac
 +  bool standbyQuery;       // request 0x10 after entering standby
 +
 +  bool rxBlockValid;
++  bool rxBlockRoutine;     // receiver block bound in a Routine mode
 +  bool rxBlockNew;         // receiver block received during this bind
 +  volatile bool rxBlockSave;
 +  volatile bool optionsSave;
