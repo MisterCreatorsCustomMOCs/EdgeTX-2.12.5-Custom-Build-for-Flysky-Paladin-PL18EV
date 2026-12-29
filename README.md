@@ -2,7 +2,7 @@
 
 # EdgeTX 2.12.5 – FRM301 Support for Flysky Paladin PL18EV
 
-**Firmware MC 2.0** · based on EdgeTX 2.12.5 · made by **MisterCreators Custom MOCs** ([mistercreator.de](https://mistercreator.de))
+**Firmware MC 2.1** · based on EdgeTX 2.12.5 · made by **MisterCreators Custom MOCs** ([mistercreator.de](https://mistercreator.de))
 
 This package adds support for the **FlySky FRM301** RF module (the module that ships with the
 Paladin PL18EV) to EdgeTX 2.12.5. The FRM301 is used as an external **AFHDS3** module, just like
@@ -10,7 +10,7 @@ the FRM303. Binding, two-way telemetry, channel output and automatic reconnect a
 all work, and the receiver ID is stored in the model file.
 
 On top of that, the package fixes the 3-state stick buttons (EXT3/EXT4), brings a charging logic
-modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 2.0**.
+modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 2.1**.
 
 ![External RF set to AFHDS3 (screenshot from MC 1.2)](images/module_auto.png)
 
@@ -45,14 +45,14 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 2.0**.
   (4in1 multiprotocol module), selectable in the hardware settings, power switched by the
   firmware.
 - **New Lua functions:** `usbConnected()` and `getChargeState()`.
-- **Version page** shows *MC 2.0 (based on EdgeTX 2.12.5)*. Companion and the SD card check keep
+- **Version page** shows *MC 2.1 (based on EdgeTX 2.12.5)*. Companion and the SD card check keep
   working.
 
 ## Contents of this folder
 
 | File / folder | Description |
 |---------------|-------------|
-| `EdgeTX-2.12.5-PL18EV-MC2.0.bin` | Ready-to-flash firmware **MC 2.0** for the Paladin PL18EV, contains all patches below |
+| `EdgeTX-2.12.5-PL18EV-MC2.1.bin` | Ready-to-flash firmware **MC 2.1** for the Paladin PL18EV, contains all patches below |
 | `EdgeTX-2.12.5-PL18EV-MC1.4.bin`, `…MC1.3.bin`, `…MC1.2.bin` | Previous versions |
 | `patches/01-pl18ev-mc-custom.patch` | Base of the MC build: internal Crossfire on the Bluetooth port, Lua `usbConnected()` / `getChargeState()`, charge screen, version display |
 | `patches/02-pl18ev-frm301.patch` | **FRM301 support** as an external AFHDS3 module |
@@ -69,7 +69,7 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 2.0**.
 - A PC with **Chrome or Edge** (for EdgeTX Buddy) and a USB cable.
 - The battery fully charged.
 
-## Installation – flashing MC 2.0 with EdgeTX Buddy
+## Installation – flashing MC 2.1 with EdgeTX Buddy
 
 ### Before you start
 
@@ -90,7 +90,7 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 2.0**.
    radio now shows up as a DFU device (the display stays dark).
 5. Open **https://buddy.edgetx.org** in **Chrome or Edge**.
 6. Go to **Flash**. Instead of picking a version from the list, choose the **local firmware file**
-   (file upload) and select `EdgeTX-2.12.5-PL18EV-MC2.0.bin`.
+   (file upload) and select `EdgeTX-2.12.5-PL18EV-MC2.1.bin`.
 7. Click **Flash via USB**, pick the DFU device (**STM32 BOOTLOADER**) in the browser dialog and
    wait (about 2 minutes). **Don't unplug the cable while flashing.**
 8. When Buddy says it's done, unplug the USB cable and briefly press the lower hidden button
@@ -100,7 +100,7 @@ modelled on FlySkyOS and comes as a ready-to-flash firmware file: **MC 2.0**.
 ![About EdgeTX page after flashing](images/version.png)
 
 Under *Radio Setup → About EdgeTX* (the **i** tab) you now see
-**"VERS: MC 2.0 (based on EdgeTX 2.12.5)"** and **"BUILD: MisterCreators Custom MOCs"**.
+**"VERS: MC 2.1 (based on EdgeTX 2.12.5)"** and **"BUILD: MisterCreators Custom MOCs"**.
 
 ### Alternative: EdgeTX bootloader (no PC driver needed)
 **WARNING:** this method is known to fail sometimes, and the radio then
@@ -115,7 +115,7 @@ Flashing with EdgeTX Buddy is therefore recommended!
 
 ### Updating from MC 1.0 – MC 1.9
 
-Simply flash MC 2.0 over it. Models and settings are kept, and the FRM301 doesn't need to be
+Simply flash MC 2.1 over it. Models and settings are kept, and the FRM301 doesn't need to be
 bound again.
 
 ### Going back
@@ -145,6 +145,8 @@ FlySkyOS you need the backup of the original FlySky firmware (see *Before you st
    **Receiver** below shows which receivers work with the selected mode (since MC 2.0):
    *Classic 18ch / C-Fast 10ch* → Classic receivers (FTr10, FTr4, FTr16S, FGr4, FGr4S, FGr4P),
    *Routine 18ch / Fast 8ch / Lora 12ch* → Enhanced receivers (FGr12B, FGr8B ...).
+   For Enhanced receivers use *Routine 18ch* with **Unicast/Telemetry** (two way), as FlySky
+   recommends, and bind again after changing between Classic and Routine.
 5. **Module Status** shows the current state of the module and the receiver (e.g.
    *Disconnected* before binding).
 
@@ -306,7 +308,7 @@ end
 | Receiver doesn't reconnect after a restart | Bind once more with MC 1.3 or newer, the receiver ID is then saved in the model. |
 | Stick buttons give odd values (e.g. −100 % at rest, +100 % for every press) | Learn them under *Hardware → Stick buttons* (see above) and remove `btn3p.lua` from the model. |
 | Storage warnings after a detour to FlySkyOS | Back up the SD card / internal storage and format it, then copy your files back. |
-| *About EdgeTX* doesn't show MC 2.0 | The flash didn't finish. Flash again and don't unplug the cable during flashing. |
+| *About EdgeTX* doesn't show MC 2.1 | The flash didn't finish. Flash again and don't unplug the cable during flashing. |
 
 Always test range and failsafe before flying or driving.
 
@@ -324,7 +326,7 @@ git apply ../patches/03-pl18ev-stickbuttons.patch
 git apply ../patches/04-pl18ev-charging.patch
 git apply ../patches/05-pl18-splash.patch
 mkdir build && cd build
-cmake -DPCB=PL18 -DPCBREV=PL18EV -DPL18EV_INTERNAL_CRSF=ON -DMC_VERSION=2.0 -DCMAKE_BUILD_TYPE=Release ..
+cmake -DPCB=PL18 -DPCBREV=PL18EV -DPL18EV_INTERNAL_CRSF=ON -DMC_VERSION=2.1 -DCMAKE_BUILD_TYPE=Release ..
 make firmware
 ```
 
@@ -369,7 +371,7 @@ the pull request for EdgeTX `main`. The FRM303 keeps working unchanged.
 
 | File | Change |
 |------|--------|
-| `pulses/afhds3_frm301.cpp/.h` (new) | Own FRM301 driver: answers the requests of the module ("host ready?", config parts 1–3, receiver block) right when they arrive or in the next cycle. Builds the configuration like FlySkyOS (PHY constants, default receiver block from a capture, two-way flag, end byte of part 2 with automatic switch-over for older module firmware). Bind like FlySkyOS: module without power for 300 ms, wait 1.5 s after start-up, send the config as "bind" (type 1) + `0x05`, repeat every 3 s. After connecting, the receiver command `0x7030`. Saves the receiver block (incl. receiver ID) and the module options in the model and gives them to the module at start-up. Channel data in every cycle (2.5 ms), frame numbers keep counting. Own send and receive buffers. |
+| `pulses/afhds3_frm301.cpp/.h` (new) | Own FRM301 driver: answers the requests of the module ("host ready?", config parts 1–3, receiver block) right when they arrive or in the next cycle. Builds the configuration like FlySkyOS (PHY constants, default receiver blocks for Classic and Routine like FlySkyOS (since MC 2.1), two-way flag, end byte of part 2 with automatic switch-over for older module firmware). Bind like FlySkyOS: module without power for 300 ms, wait 1.5 s after start-up, send the config as "bind" (type 1) + `0x05`, repeat every 3 s. After connecting, the receiver command `0x7030`. Saves the receiver block (incl. receiver ID) and the module options in the model and gives them to the module at start-up. Channel data in every cycle (2.5 ms), frame numbers keep counting. Own send and receive buffers. |
 | `pulses/afhds3.cpp` | Detection: the sender address of the received packets tells FRM301 from FRM303, and the matching driver is used. As long as no module has answered, it switches every 2 s. Configuration, failsafe, channel data and telemetry are shared functions for both drivers (behaviour for the FRM303 unchanged). |
 | `pulses/afhds3.h`, `afhds3_config.h` | `isFRM301()` and `storeModelData()` |
 | `gui/colorlcd/module/afhds3_settings.cpp/.h` | **Telemetry type** (Multicast / Unicast/Telemetry), only visible with the FRM301. Since MC 2.0 the line **Receiver** shows the receivers that work with the selected RF mode, as FlySkyOS does when the mode is selected: Classic modes → Classic receivers (FTr10/FTr4/FTr16S/FGr4/FGr4S/FGr4P), Routine modes → Enhanced receivers (FGr12B/FGr8B ...). |
@@ -431,6 +433,12 @@ show the settings **RF-Modul** and **Two way** from MC 1.2 (see *How to use → 
 
 ## Changelog
 
+- **MC 2.1**: Routine modes work with Enhanced receivers (FGr12B, FGr8B), tested by a user. Like
+  FlySkyOS, the FRM301 driver now uses its own default receiver block for the Routine modes
+  (before, the Classic block was always sent), sends the correct flag in config part 1 and sets
+  the Routine-only fields of the receiver block. The model remembers whether the receiver was bound
+  in a Classic or a Routine mode (Classic binds of older versions stay valid). Everything else as
+  in MC 2.0.
 - **MC 2.0**: AFHDS3 settings show which receivers work with the selected RF mode (like FlySkyOS): Classic modes → Classic receivers (FTr10/FTr4/FTr16S/FGr4/FGr4S/FGr4P), Routine modes → Enhanced receivers (FGr12B/FGr8B ...). Everything else as in MC 1.9.
 - **MC 1.9**: charging finally detects "full" reliably. The battery voltage on the charge screen was always 0 (EdgeTX ADC driver gives no values with the radio off) and is now read directly from the ADC. "Full" = no more charge current (charge voltage ≈ rest voltage) or the rest voltage stops rising, both only from 4.20 V. Tip: with a weak USB port (PC) the radio hardly charges – use a USB charger. The charger chip of the Paladin regulates to about 4.25 V. Check the battery calibration: with a wrong value the voltage and percent are shown too high.
 
